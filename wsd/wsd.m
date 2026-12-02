@@ -46,6 +46,9 @@ static double g_render_fraction;
 static BOOL g_spatial_upscale;
 static BOOL g_frame_gen;
 static BOOL g_voice_processing;
+static BOOL g_headless;
+static const uint32_t kHeadlessWidth = 320;
+static const uint32_t kHeadlessHeight = 180;
 static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
 static __weak id g_mode_owner;          /* the client that set it, which takes it back when it goes (a WsdClient) */
 static BOOL g_injecting;       /* set while DEBUG_INJECT feeds synthetic events */
@@ -973,6 +976,7 @@ static void maybe_apply_app_icon(WsdClient *client);
 
 /* The cursor is hidden while the client asks for it, unless one of its windows stopped showing frames. */
 static void sync_cursor(void) {
+  if (g_headless) return;
   BOOL hide = g_cursor_hide_wanted;
   for (WsdClient *c in g_clients)
     for (WsdWindow *w in c.windows.allValues)
@@ -1018,6 +1022,7 @@ static void sync_clipboard_if_changed(BOOL force) {
  * one (a dialog, a crash box) rises with it instead of hiding under it, and topmost windows stay above all others.
  * Windows on other Spaces keep theirs until that Space is the active one. */
 static void adjust_levels(BOOL active) {
+  if (g_headless) return;
   NSMutableDictionary<NSNumber *, WsdWindow *> *byNumber = [NSMutableDictionary dictionary];
   for (WsdClient *c in g_clients)
     for (WsdWindow *w in c.windows.allValues)
@@ -1064,6 +1069,7 @@ static NSScreen *primary_screen(void) {
  * above the real scale; the two axes differ only under a display mode. See PROTOCOL.md, "Render percent" and "Display
  * mode". with_mode NO leaves the game's mode out: the native screen as the render percent shows it. */
 static WsdScale scale_at(NSWindow *w, BOOL with_mode) {
+  if (g_headless) return (WsdScale){1.0, 1.0};
   BOOL moded = with_mode && (g_mode_width_px || g_mode_height_px);
   BOOL lowered = g_render_fraction < 1.0 || moded;
   NSScreen *primary = (!w || lowered) ? primary_screen() : nil;
@@ -1087,6 +1093,13 @@ static double backing_scale(NSWindow *w) { return scale_at(w, YES).x; }
 
 /* What HELLO and EV_DISPLAY give a client: the screen with the menu bar in pixels, and its work area. */
 static struct wsd_hello_reply display_info(void) {
+  if (g_headless) {
+    NSScreen *sc = primary_screen();
+    uint32_t hz = (uint32_t)MAX(sc ? sc.maximumFramesPerSecond : 60L, 60L);
+    struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), kHeadlessWidth, kHeadlessHeight, hz, 1000,
+                                0, 0, kHeadlessWidth, kHeadlessHeight, kHeadlessWidth, kHeadlessHeight};
+    return r;
+  }
   NSScreen *sc = primary_screen();
   WsdScale s = backing_scale_xy(nil), n = scale_at(nil, NO);
   NSRect vf = sc.visibleFrame; /* without the menu bar and the Dock */
@@ -1119,7 +1132,7 @@ static NSCursor *system_cursor(uint32_t cursor) {
 /* Shows g_cursor at once when the pointer is over the content of one of wsd's windows; anywhere else it comes with
  * the next -cursorUpdate:, when the pointer enters a window. */
 static void apply_cursor(void) {
-  if (!NSApp.active) return;
+  if (g_headless || !NSApp.active) return;
   NSPoint p = NSEvent.mouseLocation;
   NSWindow *w = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0]];
   if (![w isKindOfClass:WsdNSWindow.class] || !NSPointInRect([w convertPointFromScreen:p], w.contentView.frame))
@@ -1614,6 +1627,13 @@ static CAMetalLayer *make_metal_layer(void) {
 }
 /* The user (or AppKit, e.g. moving it off a removed screen) moved or resized the window: the client follows. */
 - (void)sendFrame {
+  if (g_headless) {
+    NSSize sz = self.view.bounds.size;
+    struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, 0, 0,
+                                 (uint32_t)lround(sz.width), (uint32_t)lround(sz.height)};
+    [self sendEvent:WSD_EV_FRAME payload:&f len:sizeof(f) extra:nil];
+    return;
+  }
   if (self.transitioning || self.fullscreen || self.window.miniaturized) return;
   NSWindow *w = self.window;
   WsdScale s = backing_scale_xy(w);
@@ -1645,6 +1665,7 @@ static CAMetalLayer *make_metal_layer(void) {
  * would stay under (a fullscreen window above the menu bar), then at the level adjust_levels gives it. Without
  * activate, the key window stays where it is (Win32 SWP_NOACTIVATE, WS_EX_NOACTIVATE). */
 - (void)orderInFront:(BOOL)activate {
+  if (g_headless) return;
   if (!self.nativeFullscreen && !self.nativeFullscreenTransition) {
     NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
     if (front && front != self.window && front.level > self.window.level) self.window.level = front.level;
@@ -1660,6 +1681,7 @@ static CAMetalLayer *make_metal_layer(void) {
   return NO;
 }
 - (void)setStyle:(uint32_t)style {
+  if (g_headless) return;
   NSWindowStyleMask mask = style_mask(style);
   NSWindow *w = self.window;
   ((WsdNSWindow *)w).noActivate = (style & WSD_STYLE_NOACTIVATE) != 0;
@@ -1710,6 +1732,7 @@ static CAMetalLayer *make_metal_layer(void) {
   return self.window.visible && !self.pendingHide;
 }
 - (void)minimize:(BOOL)on {
+  if (g_headless) return;
   NSWindow *w = self.window;
   if (on && self.pendingHide) [self hideNow]; /* hidden, then minimized: in that order, as without the delay */
   if (on && !w.miniaturized && !self.minimizedOut) {
@@ -2206,6 +2229,23 @@ static CAMetalLayer *make_metal_layer(void) {
  * down from the top of the main screen (Cocoa counts up from its bottom). One EV_RESIZE follows a size change. */
 - (void)setFramePx:(const struct wsd_window_frame *)f {
   NSWindow *w = self.window;
+  if (g_headless) {
+    BOOL resized = (f->flags & WSD_FRAME_SIZE) != 0;
+    BOOL clamped = NO;
+    if (resized) {
+      uint32_t cw = MIN(f->width, kHeadlessWidth);
+      uint32_t ch = MIN(f->height, kHeadlessHeight);
+      clamped = (cw != f->width || ch != f->height);
+      NSRect content = NSMakeRect(0, 0, cw, ch);
+      self.transitioning = YES;
+      [w setFrame:[w frameRectForContentRect:content] display:NO];
+      self.view.frame = content;
+      self.transitioning = NO;
+      [self sendResize];
+    }
+    if (clamped || (f->flags & WSD_FRAME_MOVE)) [self sendFrame];
+    return;
+  }
   WsdScale s = backing_scale_xy(w);
   NSRect content = [w contentRectForFrameRect:w.frame];
   if (f->flags & WSD_FRAME_SIZE) content.size = NSMakeSize(f->width / s.x, f->height / s.y);
@@ -2275,6 +2315,16 @@ static CAMetalLayer *make_metal_layer(void) {
 }
 
 - (void)setFullscreenMode:(BOOL)on {
+  if (g_headless) {
+    NSRect content = NSMakeRect(0, 0, kHeadlessWidth, kHeadlessHeight);
+    self.transitioning = YES;
+    [self.window setFrame:[self.window frameRectForContentRect:content] display:NO];
+    self.view.frame = content;
+    self.transitioning = NO;
+    self.fullscreen = on;
+    [self sendResize];
+    return;
+  }
   if (self.nativeFullscreen || self.nativeFullscreenTransition) {
     if (on) {
       self.clientFullscreen = YES;
@@ -2389,7 +2439,7 @@ static CAMetalLayer *make_metal_layer(void) {
     self.relative = NO;
   }
   sync_cursor();
-  if (self.fullscreen) NSApp.presentationOptions = NSApplicationPresentationDefault;
+  if (!g_headless && self.fullscreen) NSApp.presentationOptions = NSApplicationPresentationDefault;
   self.window.delegate = nil;
   [self.window orderOut:nil];
   [self.window close];
@@ -2521,45 +2571,52 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     [self error:WSD_WINDOW_CREATE code:-EINVAL];
     return;
   }
-  NSWindowStyleMask style = style_mask(c->style);
+  uint32_t reqW = g_headless ? MIN(c->width_px, kHeadlessWidth) : c->width_px;
+  uint32_t reqH = g_headless ? MIN(c->height_px, kHeadlessHeight) : c->height_px;
+  NSWindowStyleMask style = g_headless ? NSWindowStyleMaskBorderless : style_mask(c->style);
   WsdScale s = backing_scale_xy(nil);
-  NSRect r = NSMakeRect(120, 120, c->width_px / s.x, c->height_px / s.y);
+  NSRect r = g_headless ? NSMakeRect(0, 0, reqW, reqH) : NSMakeRect(120, 120, reqW / s.x, reqH / s.y);
   WsdWindow *w = [WsdWindow new];
   w.windowId = c->window_id;
   w.client = self;
-  w.window = [[WsdNSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
+  w.window = [[WsdNSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:g_headless];
   w.window.releasedWhenClosed = NO;
   w.window.opaque = YES;
   w.window.backgroundColor = NSColor.blackColor;
   /* Titled, resizable windows (e.g. VRChat) support native macOS Full Screen via the green button or Ctrl+Cmd+F
    * (Option-clicking the green button still zooms through WSD_EV_ZOOM). Borderless/fixed windows stay non-fullscreen
    * so game-driven WINDOW_FULLSCREEN and splash screens are unaffected. */
-  BOOL canNativeFS = (style & NSWindowStyleMaskTitled) && (style & NSWindowStyleMaskResizable);
+  BOOL canNativeFS = !g_headless && (style & NSWindowStyleMaskTitled) && (style & NSWindowStyleMaskResizable);
   w.window.collectionBehavior = canNativeFS ? NSWindowCollectionBehaviorFullScreenPrimary
                                             : NSWindowCollectionBehaviorFullScreenNone;
   w.window.tabbingMode = NSWindowTabbingModeDisallowed;
   w.window.title = title;
-  w.window.acceptsMouseMovedEvents = YES;
+  w.window.acceptsMouseMovedEvents = !g_headless;
   w.topmost = (c->style & WSD_STYLE_TOPMOST) != 0;
-  ((WsdNSWindow *)w.window).noActivate = (c->style & WSD_STYLE_NOACTIVATE) != 0;
+  ((WsdNSWindow *)w.window).noActivate = g_headless || (c->style & WSD_STYLE_NOACTIVATE) != 0;
   w.window.level = [w levelForActive:NO];
   w.window.delegate = w;
   w.view = [[WsdView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, r.size.height)];
   w.view.owner = w;
-  w.view.wantsLayer = YES;
-  w.layer = (CAMetalLayer *)w.view.layer;
+  if (!g_headless) {
+    w.view.wantsLayer = YES;
+    w.layer = (CAMetalLayer *)w.view.layer;
+  }
   w.window.contentView = w.view;
-  /* the cursor the client set shows over the content (-cursorUpdate:) */
-  [w.view addTrackingArea:[[NSTrackingArea alloc]
-                              initWithRect:NSZeroRect
-                                   options:NSTrackingCursorUpdate | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
-                                     owner:w.view
-                                  userInfo:nil]];
-  [w.window makeFirstResponder:w.view];
-  w.link = [w.view displayLinkWithTarget:w selector:@selector(tick:)];
-  [w.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  if (!g_headless) {
+    /* the cursor the client set shows over the content (-cursorUpdate:) */
+    [w.view addTrackingArea:[[NSTrackingArea alloc]
+                                initWithRect:NSZeroRect
+                                     options:NSTrackingCursorUpdate | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
+                                       owner:w.view
+                                    userInfo:nil]];
+    [w.window makeFirstResponder:w.view];
+    w.link = [w.view displayLinkWithTarget:w selector:@selector(tick:)];
+    [w.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  }
   self.windows[@(c->window_id)] = w;
-  LOG("client %d: window %u %ux%u px style 0x%x", self.pid, c->window_id, c->width_px, c->height_px, c->style);
+  LOG("client %d: window %u %ux%u px%s style 0x%x", self.pid, c->window_id, reqW, reqH,
+      g_headless ? " (headless)" : "", c->style);
 }
 
 - (void)audioOpen:(const struct wsd_audio_open *)o input:(BOOL)input {
@@ -2667,7 +2724,7 @@ static BOOL client_has_overlay(WsdClient *c) {
 }
 
 static void maybe_apply_app_icon(WsdClient *client) {
-  if (!client || client.dead || !client.appIconImage || client.appIconApplied) return;
+  if (g_headless || !client || client.dead || !client.appIconImage || client.appIconApplied) return;
   BOOL otherHasWindow = NO, otherHasOverlay = NO;
   for (WsdClient *c in g_clients) {
     if (c == client || c.dead) continue;
@@ -2726,6 +2783,18 @@ static void maybe_apply_app_icon(WsdClient *client) {
   if (!self.fdQueue.count) { [self error:WSD_BUFFER_ATTACH code:-EBADF]; return; }
   int fd = self.fdQueue.firstObject.intValue;
   [self.fdQueue removeObjectAtIndex:0];
+  if (g_headless) {
+    close(fd);
+    if (!a->buffer_id || self.buffers[@(a->buffer_id)] || self.buffers.count >= WSD_MAX_BUFFERS ||
+        !a->width || !a->height || a->width > 16384 || a->height > 16384) {
+      [self error:WSD_BUFFER_ATTACH code:-EINVAL];
+      return;
+    }
+    WsdBuffer *b = [WsdBuffer new];
+    b.bufferId = a->buffer_id; b.width = a->width; b.height = a->height; b.stride = a->stride; b.format = a->format;
+    self.buffers[@(a->buffer_id)] = b;
+    return;
+  }
   /* All 4 bytes per pixel; sampling converts each to the BGRA8 drawable. */
   MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
                       : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
@@ -2846,6 +2915,17 @@ static void maybe_apply_app_icon(WsdClient *client) {
     WsdWindow *w = [self win:m->window_id req:type];
     if (!w) break;
     w.minimizedOut = NO;
+    if (g_headless) {
+      if (m->value) {
+        [w sendResize];
+        [w sendFrame];
+        if (m->value == 1) {
+          struct wsd_window_flag f = {w.windowId, 1};
+          [w sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
+        }
+      }
+      break;
+    }
     if (m->value) {
       if (w.pendingHide) {
         w.pendingHide = 0; /* still on screen: the hide never happened */
@@ -2886,6 +2966,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
   }
   case WSD_RELATIVE_MOUSE: {
     NEED(wsd_window_flag);
+    if (g_headless) break;
     WsdWindow *w = [self win:m->window_id req:type];
     if (!w) break;
     BOOL on = m->value != 0;
@@ -2973,6 +3054,15 @@ static void maybe_apply_app_icon(WsdClient *client) {
     WsdBuffer *b = self.buffers[@(m->buffer_id)];
     if (!w) break;
     if (!b) { [self error:type code:-ENOENT]; break; }
+    if (g_headless) {
+      struct wsd_ev_presented ev = {w.windowId, b.bufferId, m->serial, m->client_time_ns, rx, rx, rx, 0, 0};
+      w.lastBuffer = b;
+      w.nPresented++;
+      [w frameShownAt:rx];
+      [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      [w releaseBuffer:b serial:m->serial shown:YES];
+      break;
+    }
     if (w.pendingBuffer) { /* mailbox: the newer frame replaces the unshown one */
       [w releaseBuffer:w.pendingBuffer serial:w.pendingSerial shown:NO];
       w.replaced++;
@@ -2991,7 +3081,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
     for (WsdClient *c in g_clients)
       for (WsdWindow *w in c.windows.allValues) {
         NSSize sz = w.window.frame.size;
-        if ((w.shown || (m->kind == 4 && w.window.miniaturized)) && sz.width * sz.height > area) {
+        if ((w.shown || g_headless || (m->kind == 4 && w.window.miniaturized)) && sz.width * sz.height > area) {
           area = sz.width * sz.height;
           best = w;
         }
@@ -3086,6 +3176,16 @@ static void maybe_apply_app_icon(WsdClient *client) {
     if (!m->width || !m->height) { [w removeOverlay]; break; }
     WsdBuffer *b = self.buffers[@(m->present.buffer_id)];
     if (!b) { [self error:type code:-ENOENT]; break; }
+    if (g_headless) {
+      struct wsd_ev_presented ev = {w.windowId, b.bufferId, m->present.serial, m->present.client_time_ns,
+                                    rx, rx, rx, 0, 0};
+      w.lastBuffer = b;
+      w.nPresented++;
+      [w frameShownAt:rx];
+      [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      [w releaseBuffer:b serial:m->present.serial shown:YES];
+      break;
+    }
     WsdWindow *o = [w overlayAt:NSMakeRect(m->x, m->y, m->width, m->height)];
     maybe_apply_app_icon(self);
     if (o.pendingBuffer) {
@@ -3197,6 +3297,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
   }
   case WSD_CURSOR_WARP: {
     NEED(wsd_cursor_pos);
+    if (g_headless) break;
     /* SetCursorPos, only while wsd is the active app (a game behind another app must not move the user's pointer) and
      * outside relative mode (the pointer stands still there and the game reads deltas). As in Wine's Mac driver
      * (-[WineApplicationController setCursorPosition:]), without the 0.25 s after a warp during which macOS keeps the
@@ -3233,6 +3334,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
   }
   case WSD_WINDOW_FOCUS: {
     NEED(wsd_window);
+    if (g_headless) break;
     WsdWindow *w = [self win:m->window_id req:type];
     if (!w || !w.shown || ((WsdNSWindow *)w.window).noActivate) break;
     /* Wine activated the window (SetForegroundWindow, a dialog taking the focus): the key window follows, as Wine's
@@ -3340,6 +3442,13 @@ static BOOL screens_changed(void) {
  * The client that asked always hears the screen as it is now (EV_DISPLAY), even when nothing changed: the driver
  * waits for it. */
 static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height) {
+  if (g_headless) {
+    if (client && !client.dead) {
+      struct wsd_hello_reply r = display_info();
+      [client send:WSD_EV_DISPLAY payload:&r len:sizeof(r) extra:nil];
+    }
+    return;
+  }
   WsdScale base = scale_at(nil, NO);
   NSSize pt = primary_screen().frame.size;
   uint32_t native_w = (uint32_t)lround(pt.width * base.x), native_h = (uint32_t)lround(pt.height * base.y);
@@ -3367,6 +3476,7 @@ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height)
  * fullscreen minimizes itself when it goes to the background (Wine's D3D9, Unreal), and nothing was left to come back
  * to. The client hears it as the user's restore (EV_MINIMIZE 0). */
 static void unminimize_if_none_visible(void) {
+  if (g_headless) return;
   WsdWindow *best = nil;
   double area = 0;
   for (WsdClient *c in g_clients)
@@ -3568,7 +3678,7 @@ static int parse_render_percent(const char *arg) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const char *dir = NULL, *render_percent = NULL;
-    int spatial_cli = -1, framegen_cli = -1, voice_cli = -1;
+    int spatial_cli = -1, framegen_cli = -1, voice_cli = -1, headless_cli = -1;
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
       else if (!strcmp(argv[i], "--exit-on-disconnect")) g_exit_on_disconnect = YES;
@@ -3578,11 +3688,13 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--no-metalfx-framegen")) framegen_cli = 0;
       else if (!strcmp(argv[i], "--voice-processing")) voice_cli = 1;
       else if (!strcmp(argv[i], "--no-voice-processing")) voice_cli = 0;
+      else if (!strcmp(argv[i], "--headless")) headless_cli = 1;
+      else if (!strcmp(argv[i], "--no-headless")) headless_cli = 0;
       else if (!strcmp(argv[i], "--render-percent")) /* a following option is not its value */
         render_percent = i + 1 < argc && strncmp(argv[i + 1], "--", 2) ? argv[++i] : "(no value)";
     }
     if (!dir) {
-      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--metalfx-spatial] [--metalfx-framegen] [--voice-processing]\n");
+      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--metalfx-spatial] [--metalfx-framegen] [--voice-processing] [--headless]\n");
       return 2;
     }
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -3594,24 +3706,36 @@ int main(int argc, char **argv) {
                         ? preferredFraction : g_render_percent / 100.0;
     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
 
-    g_dev = MTLCreateSystemDefaultDevice();
-    BOOL want_spatial = [preferences boolForKey:@"WsdMetalFXSpatial"];
-    const char *spatial_env = getenv("WSD_METALFX_SPATIAL");
-    if (spatial_env && *spatial_env) want_spatial = strcmp(spatial_env, "0") != 0;
-    if (spatial_cli >= 0) want_spatial = spatial_cli != 0;
-    if (want_spatial) {
-      g_spatial_upscale = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
-      LOG("MetalFX Spatial %s", g_spatial_upscale ? "enabled for upscaled presentation" : "unsupported; using linear presentation");
+    BOOL want_headless = NO;
+    const char *headless_env = getenv("WSD_HEADLESS");
+    if (headless_env && *headless_env) want_headless = strcmp(headless_env, "0") != 0;
+    if (headless_cli >= 0) want_headless = headless_cli != 0;
+    if (want_headless) {
+      g_headless = YES;
+      LOG("headless mode enabled (no macOS window, %ux%u virtual display, zero-cost frame release)",
+          kHeadlessWidth, kHeadlessHeight);
     }
-    BOOL want_framegen = [preferences boolForKey:@"WsdMetalFXFrameGen"];
-    const char *framegen_env = getenv("WSD_METALFX_FRAMEGEN");
-    if (framegen_env && *framegen_env) want_framegen = strcmp(framegen_env, "0") != 0;
-    if (framegen_cli >= 0) want_framegen = framegen_cli != 0;
-    if (want_framegen) {
-      if (@available(macOS 26.0, *)) {
-        g_frame_gen = g_dev && [MTLFXFrameInterpolatorDescriptor supportsDevice:g_dev];
+
+    if (!g_headless) {
+      g_dev = MTLCreateSystemDefaultDevice();
+      BOOL want_spatial = [preferences boolForKey:@"WsdMetalFXSpatial"];
+      const char *spatial_env = getenv("WSD_METALFX_SPATIAL");
+      if (spatial_env && *spatial_env) want_spatial = strcmp(spatial_env, "0") != 0;
+      if (spatial_cli >= 0) want_spatial = spatial_cli != 0;
+      if (want_spatial) {
+        g_spatial_upscale = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+        LOG("MetalFX Spatial %s", g_spatial_upscale ? "enabled for upscaled presentation" : "unsupported; using linear presentation");
       }
-      LOG("MetalFX FrameGen %s", g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU");
+      BOOL want_framegen = [preferences boolForKey:@"WsdMetalFXFrameGen"];
+      const char *framegen_env = getenv("WSD_METALFX_FRAMEGEN");
+      if (framegen_env && *framegen_env) want_framegen = strcmp(framegen_env, "0") != 0;
+      if (framegen_cli >= 0) want_framegen = framegen_cli != 0;
+      if (want_framegen) {
+        if (@available(macOS 26.0, *)) {
+          g_frame_gen = g_dev && [MTLFXFrameInterpolatorDescriptor supportsDevice:g_dev];
+        }
+        LOG("MetalFX FrameGen %s", g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU");
+      }
     }
     BOOL want_voice = [preferences boolForKey:@"WsdVoiceProcessing"];
     const char *voice_env = getenv("WSD_VOICE_PROCESSING");
@@ -3621,22 +3745,24 @@ int main(int argc, char **argv) {
       g_voice_processing = YES;
       LOG("VoiceProcessingIO enabled (echo cancellation + Voice Isolation mic mode)");
     }
-    if (g_render_fraction != g_render_percent / 100.0)
+    if (!g_headless && g_render_fraction != g_render_percent / 100.0)
       LOG("per-application guest render fraction %.6f", g_render_fraction);
-    g_queue = [g_dev newCommandQueue];
     g_audio_queue = dispatch_queue_create("wsd.audio", DISPATCH_QUEUE_SERIAL);
     /* as urgent as the game's own sound: its turns are a few loads and stores */
     g_audio_clock_queue = dispatch_queue_create(
         "wsd.audio.clock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     g_audio_run = [NSMutableArray array];
-    NSError *err = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:&err];
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
-    if (!g_pipe) { LOG("Metal setup failed: %s", err.localizedDescription.UTF8String); return 1; }
+    if (!g_headless) {
+      g_queue = [g_dev newCommandQueue];
+      NSError *err = nil;
+      id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:&err];
+      MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
+      pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
+      pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+      g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+      if (!g_pipe) { LOG("Metal setup failed: %s", err.localizedDescription.UTF8String); return 1; }
+    }
 
     static char path[128];
     int ls = make_listener(dir, path, sizeof(path));
@@ -3688,8 +3814,8 @@ int main(int argc, char **argv) {
     static WsdAppDelegate *delegate;
     delegate = [WsdAppDelegate new];
     NSApp.delegate = delegate;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    make_menu();
+    [NSApp setActivationPolicy:g_headless ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    if (!g_headless) make_menu();
     [NSApp finishLaunching];
     /* App Nap would slow wsd down while its windows are covered and nothing plays, with the game waiting on it (its
      * frames, its input, a match being found meanwhile); Wine's Mac driver turns it off the same way
@@ -3727,7 +3853,8 @@ int main(int argc, char **argv) {
     });
     dispatch_resume(clip_timer);
 
-    LOG("listening on %s (pid %d, device %s, max %ld Hz)", path, getpid(), g_dev.name.UTF8String,
+    LOG("listening on %s (pid %d, device %s, max %ld Hz)", path, getpid(),
+        g_headless ? "headless" : (g_dev.name.UTF8String ?: "none"),
         (long)primary_screen().maximumFramesPerSecond);
     struct wsd_hello_reply shown = display_info();
     LOG("render percent: requested %s, applied %d; the screen's scale %.3f reaches the clients as %.3f (desktop %ux%u px)",
