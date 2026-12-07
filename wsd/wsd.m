@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -975,6 +976,7 @@ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height)
 static void maybe_apply_app_icon(WsdClient *client);
 
 /* The cursor is hidden while the client asks for it, unless one of its windows stopped showing frames. */
+static void apply_cursor(void);
 static void sync_cursor(void) {
   if (g_headless) return;
   BOOL hide = g_cursor_hide_wanted;
@@ -983,6 +985,24 @@ static void sync_cursor(void) {
       if (w.stalled) hide = NO;
   if (hide && !g_cursor_hidden) { [NSCursor hide]; g_cursor_hidden = 1; }
   if (!hide && g_cursor_hidden) { [NSCursor unhide]; g_cursor_hidden = 0; }
+  apply_cursor();
+}
+
+/* Obelisk's game overlay (its Shift+Tab panel over the game, not an overlay plane) is not an app the user left wsd
+ * for. Before it takes the keyboard, Obelisk names the app it covers in the state of a Darwin notification
+ * (PROTOCOL.md, "Application"). Covered, wsd keeps its windows at their levels and does not tell its clients
+ * (EV_APP_DEACTIVATED): a game in exclusive fullscreen stays in view, where it minimizes itself behind another app.
+ * The key window resigns all the same, which gives the pointer and the held keys back (-windowDidResignKey:). */
+#define OVERLAY_NOTIFICATION "com.zagrios.obelisk.overlay"
+static int g_overlay_token = NOTIFY_TOKEN_INVALID;
+static BOOL g_under_overlay; /* wsd resigned for the overlay: its levels and its clients are as when it was active */
+
+static BOOL covered_by_overlay(void) {
+  uint64_t state = 0;
+  if (notify_get_state(g_overlay_token, &state) != NOTIFY_STATUS_OK) return NO;
+  pid_t obelisk = (pid_t)(state >> 32);
+  /* a state Obelisk left as it died covers nothing */
+  return (pid_t)(uint32_t)state == getpid() && obelisk > 0 && (!kill(obelisk, 0) || errno == EPERM);
 }
 
 static NSData *current_pasteboard_utf8(void) {
@@ -1023,6 +1043,7 @@ static void sync_clipboard_if_changed(BOOL force) {
  * Windows on other Spaces keep theirs until that Space is the active one. */
 static void adjust_levels(BOOL active) {
   if (g_headless) return;
+  if (g_under_overlay) active = YES;
   NSMutableDictionary<NSNumber *, WsdWindow *> *byNumber = [NSMutableDictionary dictionary];
   for (WsdClient *c in g_clients)
     for (WsdWindow *w in c.windows.allValues)
@@ -1129,15 +1150,48 @@ static NSCursor *system_cursor(uint32_t cursor) {
   return nil;
 }
 
-/* Shows g_cursor at once when the pointer is over the content of one of wsd's windows; anywhere else it comes with
- * the next -cursorUpdate:, when the pointer enters a window. */
-static void apply_cursor(void) {
-  if (g_headless || !NSApp.active) return;
+static BOOL pointer_over_content(void) {
+  if (g_headless) return NO;
   NSPoint p = NSEvent.mouseLocation;
   NSWindow *w = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0]];
-  if (![w isKindOfClass:WsdNSWindow.class] || !NSPointInRect([w convertPointFromScreen:p], w.contentView.frame))
-    return;
-  [g_cursor ?: NSCursor.arrowCursor set];
+  return [w isKindOfClass:WsdNSWindow.class] && NSPointInRect([w convertPointFromScreen:p], w.contentView.frame);
+}
+
+/* While wsd hides the cursor its windows show an empty one: macOS shows the cursor again by itself (Dock, menu bar,
+ * Mission Control, screenshots) with the hide still counted. */
+static NSCursor *shown_cursor(void) {
+  static NSCursor *empty;
+  if (!g_cursor_hidden) return g_cursor ?: NSCursor.arrowCursor;
+  if (!empty) {
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:1 pixelsHigh:1
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bytesPerRow:4 bitsPerPixel:32];
+    memset(rep.bitmapData, 0, 4);
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    [image addRepresentation:rep];
+    empty = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+  }
+  return empty;
+}
+
+/* Shows the cursor at once when the pointer is over the content of one of wsd's windows; anywhere else it comes with
+ * the next -cursorUpdate:, when the pointer enters a window. */
+static void apply_cursor(void) {
+  if (NSApp.active && pointer_over_content()) [shown_cursor() set];
+}
+
+/* CGCursorIsVisible() always answers 1, so redo the empty cursor and the hide (count kept at one) on moves over wsd's
+ * windows, on activation and on key; never over another app's window. The pointer is looked up at most every 100 ms:
+ * that asks the window server, and moves come up to a thousand times a second. */
+static void reassert_cursor_hide(void) {
+  static uint64_t last;
+  uint64_t now = now_ns();
+  if (!g_cursor_hidden || !NSApp.active || now - last < 100 * NSEC_PER_MSEC) return;
+  last = now;
+  if (!pointer_over_content()) return;
+  [shown_cursor() set];
+  [NSCursor unhide];
+  [NSCursor hide];
 }
 
 /* WSD_STYLE_* to an AppKit style mask: a titled window gets the macOS title bar and buttons; borderless otherwise
@@ -1276,6 +1330,7 @@ static CAMetalLayer *make_metal_layer(void) {
 - (void)otherMouseUp:(NSEvent *)e { [self button:e which:(uint32_t)e.buttonNumber down:NO]; }
 - (void)motion:(NSEvent *)e {
   WsdWindow *w = self.ww;
+  if (self.window.keyWindow) reassert_cursor_hide();
   CGPoint jump = CGPointZero; /* g_warp_jump, when this is the first move after the warp */
   if (e.timestamp > g_warp_time) {
     jump = g_warp_jump;
@@ -1325,10 +1380,17 @@ static CAMetalLayer *make_metal_layer(void) {
 - (void)mouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self motion:e]; }
-- (void)cursorUpdate:(NSEvent *)e { [g_cursor ?: NSCursor.arrowCursor set]; }
+- (void)cursorUpdate:(NSEvent *)e { [shown_cursor() set]; }
 - (void)scrollWheel:(NSEvent *)e {
-  struct wsd_ev_wheel w = {self.ww.windowId, e.hasPreciseScrollingDeltas | [self synth], (float)e.scrollingDeltaX,
-                           (float)e.scrollingDeltaY, [self evNs:e]};
+  uint32_t flags = e.hasPreciseScrollingDeltas ? WSD_WHEEL_PRECISE : 0;
+  if (flags) {
+    if (e.phase != NSEventPhaseNone) flags |= WSD_WHEEL_GESTURE;
+    if (e.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) flags |= WSD_WHEEL_BEGIN;
+    if (e.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) flags |= WSD_WHEEL_END;
+    if (e.momentumPhase != NSEventPhaseNone) flags |= WSD_WHEEL_MOMENTUM;
+  }
+  struct wsd_ev_wheel w = {self.ww.windowId, flags | [self synth], (float)e.scrollingDeltaX, (float)e.scrollingDeltaY,
+                           [self evNs:e]};
   [self.ww sendEvent:WSD_EV_WHEEL payload:&w len:sizeof(w) extra:nil];
 }
 @end
@@ -1430,6 +1492,7 @@ static CAMetalLayer *make_metal_layer(void) {
   [self pressHeldModifiers];
   [self syncCapsLock:(NSEvent.modifierFlags & NSEventModifierFlagCapsLock) != 0];
   sync_clipboard_if_changed(NO);
+  reassert_cursor_hide();
 }
 - (void)windowDidResignKey:(NSNotification *)n {
   g_warp_jump = CGPointZero; /* the next moves are no longer this window's */
@@ -3519,6 +3582,20 @@ static BOOL session_ending(void) {
 /* A logout, restart or shutdown leaves the game the time to close */
 #define SESSION_END_WAIT (30 * NSEC_PER_SEC)
 
+static void tell_deactivated(void) {
+  for (WsdClient *c in g_clients) [c send:WSD_EV_APP_DEACTIVATED payload:NULL len:0 extra:nil];
+}
+
+/* Obelisk's overlay closed and left wsd behind, or Obelisk ended under it: wsd goes to the background as it would
+ * have when it resigned. */
+static void overlay_left(void) {
+  if (!g_under_overlay || covered_by_overlay()) return;
+  g_under_overlay = NO;
+  if (NSApp.active) return;
+  adjust_levels(NO);
+  tell_deactivated();
+}
+
 /* Quit (Cmd-Q, the Dock) asks the game to close its windows, as the close button does, instead of ending the server
  * under a running game (which then lost its windows and input but kept running); whoever started the game ends the
  * server after it. Without any window, Quit ends the server. */
@@ -3556,23 +3633,26 @@ static BOOL session_ending(void) {
 }
 /* The windows above the menu bar (fullscreen, and those in front of one) come down as wsd resigns, before the other
  * app's windows come to the front (Wine's Mac driver also does it in -applicationWillResignActive:), and go back up
- * once wsd is active again. */
+ * once wsd is active again. They stay up under Obelisk's game overlay (see OVERLAY_NOTIFICATION). */
 - (void)applicationWillResignActive:(NSNotification *)n {
+  g_under_overlay = covered_by_overlay();
   adjust_levels(NO);
 }
 /* The game goes to the background as it does on Windows: its client puts the desktop in the foreground, as Wine's Mac
  * driver does on the same notification (APP_DEACTIVATED, macdrv_app_deactivated), and the game gets WM_ACTIVATEAPP
  * (it may pause, mute or minimize itself). Wine kept the game in the foreground until then, whatever app the user
  * was in. On request, wineobelisk.drv may keep a fullscreen game in the foreground instead; its window is no longer key
- * all the same, so the game does not take the user's pointer (see WSD_RELATIVE_MOUSE). */
+ * all the same, so the game does not take the user's pointer (see WSD_RELATIVE_MOUSE). Under Obelisk's game overlay
+ * the client is not told at all. */
 - (void)applicationDidResignActive:(NSNotification *)n {
-  for (WsdClient *c in g_clients) [c send:WSD_EV_APP_DEACTIVATED payload:NULL len:0 extra:nil];
+  if (!g_under_overlay) tell_deactivated();
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
   unminimize_if_none_visible();
   return YES;
 }
 - (void)applicationDidBecomeActive:(NSNotification *)n {
+  g_under_overlay = NO;
   if (g_ever_active) unminimize_if_none_visible();
   g_ever_active = YES;
   WsdWindow *w = g_focus_wanted;
@@ -3580,6 +3660,7 @@ static BOOL session_ending(void) {
   if (w.shown && !((WsdNSWindow *)w.window).noActivate) [w orderInFront:YES];
   adjust_levels(YES);
   sync_clipboard_if_changed(NO);
+  reassert_cursor_hide();
 }
 @end
 
@@ -3801,6 +3882,15 @@ int main(int argc, char **argv) {
                                                        queue:nil usingBlock:^(NSNotification *note) {
       LOG("application quit requested (Dock or menu), restoring input state");
       restore_input_state();
+    }];
+
+    notify_register_dispatch(OVERLAY_NOTIFICATION, &g_overlay_token, dispatch_get_main_queue(), ^(int token) {
+      overlay_left();
+    });
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidTerminateApplicationNotification
+                                                                object:nil queue:NSOperationQueue.mainQueue
+                                                            usingBlock:^(NSNotification *note) {
+      overlay_left();
     }];
 
     /* windows on the Space just shown may have kept a level of when wsd was active (adjust_levels) */

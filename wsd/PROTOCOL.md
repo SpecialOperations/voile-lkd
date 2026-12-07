@@ -70,7 +70,7 @@ rules that the header cannot express.
 | 103 | EV_BUTTON | `wsd_ev_button`: 0 left, 1 right, 2+ `buttonNumber`; position in window pixels, top-left origin |
 | 104 | EV_MOTION | `wsd_ev_motion` absolute, window pixels; bit 0 = clamped by the clip rectangle |
 | 105 | EV_RELATIVE | `wsd_ev_relative` raw deltas (relative mode only) |
-| 106 | EV_WHEEL | `wsd_ev_wheel`: `scrollingDeltaX/Y`, bit 0 of `precise` = trackpad-precise |
+| 106 | EV_WHEEL | `wsd_ev_wheel`: `scrollingDeltaX/Y`, points with `WSD_WHEEL_PRECISE`, else lines (one event per notch); `precise` holds the `WSD_WHEEL_*` flags (wsd_protocol.h) |
 | 107 | EV_FOCUS | `wsd_window_flag`: 1 key window gained, 0 lost |
 | 108 | EV_RESIZE | `wsd_ev_resize`: content size in pixels and the effective scale (see Render percent) |
 | 109 | EV_CLOSE | `wsd_window`: close button pressed; the window stays open until WINDOW_DESTROY |
@@ -82,7 +82,7 @@ rules that the header cannot express.
 | 115 | EV_MINIMIZE | `wsd_window_flag`: 1 the window went into the Dock, 0 it came back (also after WINDOW_MINIMIZE: the client ignores a state it already has) |
 | 116 | EV_ZOOM | `wsd_window`: the zoom (green) button; the client maximizes or restores and sets the frame itself |
 | 117 | EV_DISPLAY | `wsd_hello_reply`: the screen with the menu bar changed size, scale or refresh rate, or a client set a display mode (not sent for its work area alone) |
-| 118 | EV_APP_DEACTIVATED | no payload: another app became the active one (Cmd-Tab, a click elsewhere, a link opened in the browser); the client puts the game in the background |
+| 118 | EV_APP_DEACTIVATED | no payload: another app became the active one (Cmd-Tab, a click elsewhere, a link opened in the browser); the client puts the game in the background. Not sent for Obelisk's game overlay, see "Application" |
 
 All times are `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` nanoseconds, the same timebase as
 `mach_absolute_time` and `CACurrentMediaTime`.
@@ -97,6 +97,15 @@ gone, and is refused if a client is still there after 30 seconds. App Nap is off
 Coming back to the server (Cmd-Tab, the Dock) with none of its windows visible brings back the largest window in the
 Dock or minimized out of sight, which its client hears as `EV_MINIMIZE` 0: a game in exclusive fullscreen minimizes
 itself when it goes to the background.
+
+Obelisk's game overlay does not put the game in the background. Obelisk becomes the active app to show it, and first
+writes the state of the Darwin notification `com.zagrios.obelisk.overlay`: its own pid in the high 32 bits, the pid
+of the app it covers in the low 32 bits, zero for no overlay. A server that resigns while the state names it keeps
+its windows at their levels and sends no `EV_APP_DEACTIVATED`; its key window resigns all the same, which frees the
+pointer and releases the held keys. Closing the overlay makes the server active again. When the overlay closes and
+leaves the server behind, Obelisk posts the notification, and the server goes to the background as for any other
+app; it does too when Obelisk ends under its overlay. obelisk-input reads the same state ten times a second, and
+shows the game its gamepads at rest while the overlay is over one.
 
 ## Render percent
 
