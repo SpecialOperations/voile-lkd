@@ -245,6 +245,8 @@ static BOOL g_spatial_upscale;
 static BOOL g_frame_gen;
 static BOOL g_voice_processing;
 static BOOL g_headless;
+static BOOL g_immediate_present = YES;
+static NSUInteger g_overlay_max_drawables = 2;
 static const uint32_t kHeadlessWidth = 320;
 static const uint32_t kHeadlessHeight = 180;
 static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
@@ -430,6 +432,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 @property uint64_t pendingSerial, pendingClientNs, pendingReceivedNs;
 @property(strong) id<MTLSharedEvent> pendingWaitEvent, pendingSignalEvent;
 @property uint64_t pendingWaitValue, pendingSignalValue;
+@property int unpresentedDrawables;
 @property uint32_t replaced, nPresented, nZero;
 /* present interval statistics (logged every 120 shown frames per plane) */
 @property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
@@ -840,7 +843,9 @@ static void vpio_slot_detach(struct wsd_vpio_slot *slots, int idx) {
  * input (2026-10-21: Rocket League reopened a stream every 0.45 s, and each frame was held 0.4 to 0.9 s), so a
  * stream's unit is made, started, stopped and disposed in order on this queue. */
 static dispatch_queue_t g_audio_queue;
+static dispatch_queue_t g_audio_input_queue;
 static dispatch_queue_t g_audio_clock_queue;
+static pthread_mutex_t g_vpio_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define OBELISK_VR_MIC_MAGIC 0x4D52564Fu
 #define OBELISK_VR_MIC_VERSION 1u
@@ -885,8 +890,9 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
 }
 /* On g_audio_queue: attach an output stream to the shared VoiceProcessingIO hub (Bus 0 stereo AEC reference). */
 - (OSStatus)setUpVpioOutput:(struct wsd_audio_open)o sample:(uint32_t)sample {
+  pthread_mutex_lock(&g_vpio_lock);
   OSStatus e = vpio_ensure();
-  if (e != noErr) return e;
+  if (e != noErr) { pthread_mutex_unlock(&g_vpio_lock); return e; }
   AudioStreamBasicDescription src = {0};
   src.mSampleRate = o.rate;
   src.mFormatID = kAudioFormatLinearPCM;
@@ -911,7 +917,7 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
       SInt32 chmap[2] = {0, 0};
       AudioConverterSetProperty(self.rt->conv, kAudioConverterChannelMap, sizeof(chmap), chmap);
     }
-    if (e != noErr) { vpio_maybe_dispose(); return e; }
+    if (e != noErr) { vpio_maybe_dispose(); pthread_mutex_unlock(&g_vpio_lock); return e; }
     self.rt->out_frames = (uint32_t)ceil((double)WSD_VPIO_MAX_FRAMES * o.rate / g_vpio.rate) + 128;
     self.rt->out = calloc(self.rt->out_frames, o.frame_bytes);
   }
@@ -919,17 +925,20 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   if (slot < 0) {
     if (self.rt->conv) { AudioConverterDispose(self.rt->conv); self.rt->conv = NULL; }
     vpio_maybe_dispose();
+    pthread_mutex_unlock(&g_vpio_lock);
     return -1;
   }
   self.vpio = YES;
   self.vpioSlot = slot;
   g_vpio.attached++;
+  pthread_mutex_unlock(&g_vpio_lock);
   return noErr;
 }
-/* On g_audio_queue: attach an input stream to the shared VoiceProcessingIO hub (Bus 1 AEC + Voice Isolation mic). */
+/* On g_audio_input_queue: attach an input stream to the shared VoiceProcessingIO hub (Bus 1 AEC + Voice Isolation mic). */
 - (OSStatus)setUpVpioInput:(struct wsd_audio_open)o {
+  pthread_mutex_lock(&g_vpio_lock);
   OSStatus e = vpio_ensure();
-  if (e != noErr) return e;
+  if (e != noErr) { pthread_mutex_unlock(&g_vpio_lock); return e; }
   AudioStreamBasicDescription dst = {0};
   dst.mSampleRate = o.rate;
   dst.mFormatID = kAudioFormatLinearPCM;
@@ -954,7 +963,7 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
       SInt32 chmap[8] = {0, 0, 0, 0, 0, 0, 0, 0};
       AudioConverterSetProperty(self.rt->conv, kAudioConverterChannelMap, o.channels * (UInt32)sizeof(SInt32), chmap);
     }
-    if (e != noErr) { vpio_maybe_dispose(); return e; }
+    if (e != noErr) { vpio_maybe_dispose(); pthread_mutex_unlock(&g_vpio_lock); return e; }
     self.rt->out_frames = (uint32_t)ceil((double)WSD_VPIO_MAX_FRAMES * o.rate / g_vpio.rate) + 64;
     self.rt->out = calloc(self.rt->out_frames, o.frame_bytes);
   }
@@ -962,11 +971,13 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   if (slot < 0) {
     if (self.rt->conv) { AudioConverterDispose(self.rt->conv); self.rt->conv = NULL; }
     vpio_maybe_dispose();
+    pthread_mutex_unlock(&g_vpio_lock);
     return -1;
   }
   self.vpio = YES;
   self.vpioSlot = slot;
   g_vpio.attached++;
+  pthread_mutex_unlock(&g_vpio_lock);
   return noErr;
 }
 /* On g_audio_queue: a default-output unit that plays the ring in the client's format. */
@@ -1294,40 +1305,44 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   if (e != noErr) [self teardown];
   return e;
 }
-/* On g_audio_queue. */
+/* On g_audio_queue / g_audio_input_queue. */
 - (OSStatus)startUnit {
   if (self.vrMic) return noErr;
   if (self.vpio) {
-    if (!g_vpio.unit) return noErr;
-    if (!self.vpioStarted) {
+    pthread_mutex_lock(&g_vpio_lock);
+    OSStatus e = noErr;
+    if (g_vpio.unit && !self.vpioStarted) {
       self.vpioStarted = YES;
       if (++g_vpio.started == 1) {
-        OSStatus e = AudioOutputUnitStart(g_vpio.unit);
+        e = AudioOutputUnitStart(g_vpio.unit);
         if (e != noErr) { self.vpioStarted = NO; g_vpio.started--; }
-        return e;
       }
     }
-    return noErr;
+    pthread_mutex_unlock(&g_vpio_lock);
+    return e;
   }
   if (!self.unit) return noErr; /* its setup failed: the client gets that error */
   return AudioOutputUnitStart(self.unit);
 }
-/* On g_audio_queue. */
+/* On g_audio_queue / g_audio_input_queue. */
 - (void)stopUnit {
   if (self.vrMic) return;
   if (self.vpio) {
+    pthread_mutex_lock(&g_vpio_lock);
     if (self.vpioStarted) {
       self.vpioStarted = NO;
       if (--g_vpio.started == 0 && g_vpio.unit) AudioOutputUnitStop(g_vpio.unit);
     }
+    pthread_mutex_unlock(&g_vpio_lock);
     return;
   }
   if (self.unit) AudioOutputUnitStop(self.unit);
 }
-/* On g_audio_queue. */
+/* On g_audio_queue / g_audio_input_queue. */
 - (void)teardown {
   if (self.vrMic) [self closeVrMicShm];
   if (self.vpio) {
+    pthread_mutex_lock(&g_vpio_lock);
     vpio_slot_detach(self.input ? g_vpio.in_slots : g_vpio.out_slots, self.vpioSlot);
     self.vpioSlot = -1;
     if (self.vpioStarted) {
@@ -1338,6 +1353,7 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
     self.vpio = NO;
     if (g_vpio.attached > 0) g_vpio.attached--;
     vpio_maybe_dispose();
+    pthread_mutex_unlock(&g_vpio_lock);
     return;
   }
   if (!self.unit) return;
@@ -1546,8 +1562,48 @@ static void adjust_levels(BOOL active) {
 /* The screen with the menu bar: the client's display, and the origin of the pixel coordinates wsd exchanges with it.
  * NSScreen.mainScreen is the screen of the key window, which moves (2026-10-04: with Obelisk on the MacBook's screen,
  * Rocket League got 3024x1964 while its window was on a 2560x1440 one, and its picture overflowed). */
+struct WsdPrimaryScreenCache {
+  BOOL valid;
+  NSRect frame;
+  NSRect visibleFrame;
+  double backingScaleFactor;
+  NSInteger maximumFramesPerSecond;
+};
+static struct WsdPrimaryScreenCache g_primary_screen_cache;
+
 static NSScreen *primary_screen(void) {
   return NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+}
+
+static void invalidate_primary_screen_cache(void) {
+  g_primary_screen_cache.valid = NO;
+}
+
+static void display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
+  (void)display; (void)userInfo;
+  if (flags & kCGDisplayBeginConfigurationFlag) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    invalidate_primary_screen_cache();
+  });
+}
+
+static struct WsdPrimaryScreenCache primary_screen_metrics(void) {
+  if (!g_primary_screen_cache.valid) {
+    NSScreen *sc = primary_screen();
+    if (sc) {
+      g_primary_screen_cache.frame = sc.frame;
+      g_primary_screen_cache.visibleFrame = sc.visibleFrame;
+      g_primary_screen_cache.backingScaleFactor = sc.backingScaleFactor > 0.0 ? sc.backingScaleFactor : 1.0;
+      g_primary_screen_cache.maximumFramesPerSecond = MAX(sc.maximumFramesPerSecond, 60L);
+    } else {
+      g_primary_screen_cache.frame = NSMakeRect(0, 0, 1920, 1080);
+      g_primary_screen_cache.visibleFrame = g_primary_screen_cache.frame;
+      g_primary_screen_cache.backingScaleFactor = 1.0;
+      g_primary_screen_cache.maximumFramesPerSecond = 60L;
+    }
+    g_primary_screen_cache.valid = YES;
+  }
+  return g_primary_screen_cache;
 }
 
 /* The effective scale, in pixels per point on each axis: the real backing scale lowered by the render percent, then
@@ -1559,12 +1615,12 @@ static WsdScale scale_at(NSWindow *w, BOOL with_mode) {
   if (g_headless) return (WsdScale){1.0, 1.0};
   BOOL moded = with_mode && (g_mode_width_px || g_mode_height_px);
   BOOL lowered = g_render_fraction < 1.0 || moded;
-  NSScreen *primary = (!w || lowered) ? primary_screen() : nil;
-  double s = w ? w.backingScaleFactor : primary.backingScaleFactor;
+  struct WsdPrimaryScreenCache pm = (!w || lowered) ? primary_screen_metrics() : (struct WsdPrimaryScreenCache){0};
+  double s = w ? w.backingScaleFactor : pm.backingScaleFactor;
   s = s > 0 ? s : 1.0;
   WsdScale r = {s, s};
   if (lowered) {
-    NSSize pt = primary.frame.size;
+    NSSize pt = pm.frame.size;
     if (g_render_fraction < 1.0) {
       double min_scale = MAX(640.0 / pt.width, 480.0 / pt.height);
       r.x = r.y = MIN(s, MAX(s * g_render_fraction, min_scale));
@@ -1580,22 +1636,21 @@ static double backing_scale(NSWindow *w) { return scale_at(w, YES).x; }
 
 /* What HELLO and EV_DISPLAY give a client: the screen with the menu bar in pixels, and its work area. */
 static struct wsd_hello_reply display_info(void) {
+  struct WsdPrimaryScreenCache pm = primary_screen_metrics();
   if (g_headless) {
-    NSScreen *sc = primary_screen();
-    uint32_t hz = (uint32_t)MAX(sc ? sc.maximumFramesPerSecond : 60L, 60L);
+    uint32_t hz = (uint32_t)MAX(pm.maximumFramesPerSecond, 60L);
     struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), kHeadlessWidth, kHeadlessHeight, hz, 1000,
                                 0, 0, kHeadlessWidth, kHeadlessHeight, kHeadlessWidth, kHeadlessHeight};
     return r;
   }
-  NSScreen *sc = primary_screen();
   WsdScale s = backing_scale_xy(nil), n = scale_at(nil, NO);
-  NSRect vf = sc.visibleFrame; /* without the menu bar and the Dock */
-  struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(sc.frame.size.width * s.x),
-                              (uint32_t)lround(sc.frame.size.height * s.y), (uint32_t)sc.maximumFramesPerSecond,
-                              (uint32_t)lround(s.x * 1000), (int32_t)lround((vf.origin.x - sc.frame.origin.x) * s.x),
-                              (int32_t)lround((NSMaxY(sc.frame) - NSMaxY(vf)) * s.y),
+  NSRect vf = pm.visibleFrame; /* without the menu bar and the Dock */
+  struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(pm.frame.size.width * s.x),
+                              (uint32_t)lround(pm.frame.size.height * s.y), (uint32_t)pm.maximumFramesPerSecond,
+                              (uint32_t)lround(s.x * 1000), (int32_t)lround((vf.origin.x - pm.frame.origin.x) * s.x),
+                              (int32_t)lround((NSMaxY(pm.frame) - NSMaxY(vf)) * s.y),
                               (uint32_t)lround(vf.size.width * s.x), (uint32_t)lround(vf.size.height * s.y),
-                              (uint32_t)lround(sc.frame.size.width * n.x), (uint32_t)lround(sc.frame.size.height * n.y)};
+                              (uint32_t)lround(pm.frame.size.width * n.x), (uint32_t)lround(pm.frame.size.height * n.y)};
   return r;
 }
 static struct wsd_hello_reply g_display; /* the screen the clients were last told of */
@@ -1863,6 +1918,12 @@ static CAMetalLayer *make_metal_layer(void) {
 
 /* ---------------------------------------------------------------- windows and present */
 
+@interface WsdOnceFlag : NSObject
+@property BOOL fired;
+@end
+@implementation WsdOnceFlag
+@end
+
 static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (!ev) return;
   if (val > ev.signaledValue) ev.signaledValue = val;
@@ -1923,7 +1984,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   WsdScale s = [self pointerScale];
   NSPoint vp = NSMakePoint(px.x / s.x, self.view.bounds.size.height - px.y / s.y);
   NSPoint sp = [self.window convertPointToScreen:[self.view convertPoint:vp toView:nil]];
-  return CGPointMake(sp.x, NSMaxY(primary_screen().frame) - sp.y);
+  return CGPointMake(sp.x, NSMaxY(primary_screen_metrics().frame) - sp.y);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
   struct wsd_window w = {self.windowId};
@@ -2078,6 +2139,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       if (o.overlaySublayer.superlayer) [o.overlaySublayer removeFromSuperlayer];
       o.layer = self.layer;
       self.layer.frame = self.view.bounds;
+      self.layer.maximumDrawableCount = g_overlay_max_drawables;
       double backing = self.window.backingScaleFactor > 0.0 ? self.window.backingScaleFactor : 1.0;
       self.layer.contentsScale = backing;
       [CATransaction commit];
@@ -2093,6 +2155,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   } else {
     BOOL changed = self.directScanout;
     self.directScanout = NO;
+    self.layer.maximumDrawableCount = 3;
     if (o && o.overlaySublayer) {
       if (o.layer != o.overlaySublayer || !o.overlaySublayer.superlayer) {
         [CATransaction begin];
@@ -2193,7 +2256,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   NSWindow *w = self.window;
   WsdScale s = backing_scale_xy(w);
   NSRect content = [w contentRectForFrameRect:w.frame];
-  double top = NSMaxY(primary_screen().frame);
+  double top = NSMaxY(primary_screen_metrics().frame);
   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * s.x),
                                (int32_t)lround((top - NSMaxY(content)) * s.y), (uint32_t)lround(content.size.width * s.x),
                                (uint32_t)lround(content.size.height * s.y)};
@@ -2532,7 +2595,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   BOOL redisplay = NO;
   BOOL presentHeldReal = NO;
   uint64_t tick_ns = now_ns();
-  double maxHz = MAX((double)(self.window.screen ?: primary_screen()).maximumFramesPerSecond, 60.0);
+  NSScreen *winScreen = self.window.screen;
+  double maxHz = MAX((double)(winScreen ? winScreen.maximumFramesPerSecond : primary_screen_metrics().maximumFramesPerSecond), 60.0);
   double refreshNs = 1e9 / maxHz;
 
   if (!b && g_frame_gen && self.isOverlay && self.fgRealPending && self.fgHasHistory) {
@@ -2565,6 +2629,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   double wantScale = (direct || upscaling) ? self.window.backingScaleFactor : backing_scale(self.window);
   if (wantScale > 0.0 && fabs(self.layer.contentsScale - wantScale) > 1e-6) self.layer.contentsScale = wantScale;
   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+  if (self.unpresentedDrawables >= (int)self.layer.maximumDrawableCount) return;
   id<CAMetalDrawable> d = [self.layer nextDrawable];
   if (!d) return; /* keep it pending */
 
@@ -2591,49 +2656,56 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   BOOL ranFrameGen = NO;
 
   if (!presentHeldReal && !redisplay && g_frame_gen && self.isOverlay) {
-    [self prepareFrameGenFor:b];
-    if (@available(macOS 26.0, *)) {
-      id<MTLFXFrameInterpolator> fi = self.fgInterpolator;
-      if (fi) {
-        uint64_t dtNs = self.fgLastFrameNs && tick_ns > self.fgLastFrameNs ? (tick_ns - self.fgLastFrameNs) : 0;
-        self.fgLastFrameNs = tick_ns;
-        if (dtNs > 0 && dtNs < 250000000ULL) {
-          self.fgSmoothIntervalNs = self.fgSmoothIntervalNs
-              ? (uint64_t)(self.fgSmoothIntervalNs * 0.8 + dtNs * 0.2)
-              : dtNs;
-        }
-        int nextSlot = self.fgHasHistory ? (1 - self.fgCurSlot) : 0;
-        id<MTLTexture> nextTex = nextSlot == 0 ? self.fgHistory0 : self.fgHistory1;
-        id<MTLTexture> prevTex = self.fgCurSlot == 0 ? self.fgHistory0 : self.fgHistory1;
-        id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
-        [copy copyFromTexture:b.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(b.width, b.height, 1) toTexture:nextTex
-             destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [copy endEncoding];
+    uint64_t prevLastNs = self.fgLastFrameNs;
+    uint64_t dtNs = prevLastNs && tick_ns > prevLastNs ? (tick_ns - prevLastNs) : 0;
+    uint64_t smoothNs = self.fgSmoothIntervalNs;
+    if (dtNs > 0 && dtNs < 250000000ULL) {
+      smoothNs = smoothNs ? (uint64_t)(smoothNs * 0.8 + dtNs * 0.2) : dtNs;
+    }
+    BOOL longGap = dtNs == 0 || dtNs >= 250000000ULL;
+    BOOL alreadyAtRefresh = dtNs > 0 && (double)dtNs < refreshNs * 1.25;
+    if (alreadyAtRefresh || (longGap && !self.fgInterpolator)) {
+      self.fgHasHistory = NO;
+      self.fgResetHistory = YES;
+      self.fgRealPending = NO;
+    } else {
+      [self prepareFrameGenFor:b];
+      if (@available(macOS 26.0, *)) {
+        id<MTLFXFrameInterpolator> fi = self.fgInterpolator;
+        if (fi) {
+          int nextSlot = self.fgHasHistory ? (1 - self.fgCurSlot) : 0;
+          id<MTLTexture> nextTex = nextSlot == 0 ? self.fgHistory0 : self.fgHistory1;
+          id<MTLTexture> prevTex = self.fgCurSlot == 0 ? self.fgHistory0 : self.fgHistory1;
+          id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+          [copy copyFromTexture:b.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(b.width, b.height, 1) toTexture:nextTex
+               destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+          [copy endEncoding];
 
-        BOOL longGap = dtNs == 0 || dtNs >= 250000000ULL;
-        BOOL alreadyAtRefresh = dtNs > 0 && (double)dtNs < refreshNs * 1.25;
-        if (self.fgHasHistory && !longGap && !alreadyAtRefresh) {
-          fi.prevColorTexture = prevTex;
-          fi.colorTexture = nextTex;
-          fi.outputTexture = self.fgOutput;
-          fi.deltaTime = (float)MIN(MAX(dtNs / 1e9, 1.0 / 240.0), 0.25);
-          fi.shouldResetHistory = self.fgResetHistory;
-          [fi encodeToCommandBuffer:cb];
-          self.fgResetHistory = NO;
-          self.fgRealPending = YES;
-          self.fgInterpTickNs = tick_ns;
-          source = self.fgOutput;
-          ranFrameGen = YES;
-        } else {
-          self.fgResetHistory = YES;
-          self.fgRealPending = NO;
-          source = nextTex;
+          if (self.fgHasHistory && !longGap) {
+            fi.prevColorTexture = prevTex;
+            fi.colorTexture = nextTex;
+            fi.outputTexture = self.fgOutput;
+            fi.deltaTime = (float)MIN(MAX(dtNs / 1e9, 1.0 / 240.0), 0.25);
+            fi.shouldResetHistory = self.fgResetHistory;
+            [fi encodeToCommandBuffer:cb];
+            self.fgResetHistory = NO;
+            self.fgRealPending = YES;
+            self.fgInterpTickNs = tick_ns;
+            source = self.fgOutput;
+            ranFrameGen = YES;
+          } else {
+            self.fgResetHistory = YES;
+            self.fgRealPending = NO;
+            source = nextTex;
+          }
+          self.fgCurSlot = nextSlot;
+          self.fgHasHistory = YES;
         }
-        self.fgCurSlot = nextSlot;
-        self.fgHasHistory = YES;
       }
     }
+    self.fgLastFrameNs = tick_ns;
+    self.fgSmoothIntervalNs = smoothNs;
   }
 
   id<MTLTexture> presented = source;
@@ -2686,12 +2758,18 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (b) self.replaced = 0;
   uint64_t serial = b ? self.pendingSerial : 0;
   __weak WsdWindow *weakSelf = self;
+  WsdOnceFlag *drawFlag = [WsdOnceFlag new];
+  self.unpresentedDrawables++;
   NSUInteger drawableWidth = d.texture.width, drawableHeight = d.texture.height;
   [d addPresentedHandler:^(id<MTLDrawable> dr) {
     struct wsd_ev_presented e2 = ev;
     e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
     dispatch_async(dispatch_get_main_queue(), ^{
       WsdWindow *sw = weakSelf;
+      if (!drawFlag.fired) {
+        drawFlag.fired = YES;
+        if (sw && sw.unpresentedDrawables > 0) sw.unpresentedDrawables--;
+      }
       if (e2.presented_ns) sw.nPresented++; else sw.nZero++;
       if (e2.presented_ns && !redisplay) {
         if (ranFrameGen && sw && ((++sw.fgPresented % 120) == 1))
@@ -2742,6 +2820,13 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
     (void)layer;
     if (c.status != MTLCommandBufferStatusCompleted) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        WsdWindow *sw = weakSelf;
+        if (!drawFlag.fired) {
+          drawFlag.fired = YES;
+          if (sw && sw.unpresentedDrawables > 0) sw.unpresentedDrawables--;
+        }
+      });
       if (ranFrameGen) {
         LOG("window %u: MetalFX FrameGen failed: %s", ev.window_id, c.error.localizedDescription.UTF8String);
         dispatch_async(dispatch_get_main_queue(), ^{ g_frame_gen = NO; [weakSelf resetFrameGen]; });
@@ -2813,7 +2898,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   NSRect content = [w contentRectForFrameRect:w.frame];
   if (f->flags & WSD_FRAME_SIZE) content.size = NSMakeSize(f->width / s.x, f->height / s.y);
   if (f->flags & WSD_FRAME_MOVE) {
-    double top = NSMaxY(primary_screen().frame);
+    double top = NSMaxY(primary_screen_metrics().frame);
     content.origin = NSMakePoint(f->x / s.x, top - f->y / s.y - content.size.height);
   } else {
     content.origin.y += [w contentRectForFrameRect:w.frame].size.height - content.size.height; /* keep the top edge */
@@ -2853,7 +2938,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 /* A fullscreen window keeps covering its screen when that screen changes (resolution, scale). The client hears of the
  * size in pixels when the frame moved, or when the scale did (rescaled): the same points are other pixels then. */
 - (void)fitScreen:(BOOL)rescaled {
-  NSRect want = (self.window.screen ?: primary_screen()).frame;
+  NSScreen *winScreen = self.window.screen;
+  NSRect want = winScreen ? winScreen.frame : primary_screen_metrics().frame;
   if (!self.fullscreen) return;
   BOOL moved = !NSEqualRects(self.window.frame, want);
   if (moved) {
@@ -2870,7 +2956,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (self.fullscreen || self.nativeFullscreen || self.nativeFullscreenTransition || self.window.miniaturized) return;
   NSWindow *w = self.window;
   NSRect content = [w contentRectForFrameRect:w.frame];
-  double top = NSMaxY(primary_screen().frame);
+  double top = NSMaxY(primary_screen_metrics().frame);
   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * old.x),
                                (int32_t)lround((top - NSMaxY(content)) * old.y), (uint32_t)lround(content.size.width * old.x),
                                (uint32_t)lround(content.size.height * old.y)};
@@ -2907,7 +2993,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     w.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
     w.styleMask = NSWindowStyleMaskBorderless;
     w.hasShadow = NO;
-    [w setFrame:w.screen ? w.screen.frame : primary_screen().frame display:YES];
+    [w setFrame:w.screen ? w.screen.frame : primary_screen_metrics().frame display:YES];
     @try {
       NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
       self.presentationHidden = YES;
@@ -2964,6 +3050,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     o.client = self.client;
     o.window = self.window;
     o.overlaySublayer = make_metal_layer();
+    o.overlaySublayer.maximumDrawableCount = g_overlay_max_drawables;
     o.overlaySublayer.contentsScale = s.x;
     o.layer = o.overlaySublayer;
     self.overlay = o;
@@ -3020,7 +3107,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
  * with the scale alone, a warp into a window showing a frame taller than its view came back lower (a 1418 px high
  * frame in a 1359 px view, as Killing Floor's: a warp to y=709 comes back as 740). Elsewhere, the screen's scale. */
 static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
-  double top = NSMaxY(primary_screen().frame);
+  double top = NSMaxY(primary_screen_metrics().frame);
   for (NSWindow *nw in NSApp.orderedWindows) {
     if (![nw isKindOfClass:WsdNSWindow.class]) continue;
     WsdWindow *w = (WsdWindow *)nw.delegate;
@@ -3090,7 +3177,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   [self.buffers removeAllObjects]; /* textures die after in-flight command buffers release them */
   for (WsdAudio *a in self.audio.allValues) {
     audio_clock_leave(a);
-    dispatch_async(g_audio_queue, ^{ [a teardown]; });
+    dispatch_async(a.input ? g_audio_input_queue : g_audio_queue, ^{ [a teardown]; });
   }
   [self.audio removeAllObjects];
   if (g_cursor && [self.cursors.allValues containsObject:g_cursor]) {
@@ -3235,7 +3322,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   struct wsd_audio_open open = *o;
   pid_t pid = self.pid;
   __weak WsdClient *weakSelf = self;
-  dispatch_async(g_audio_queue, ^{
+  dispatch_async(input ? g_audio_input_queue : g_audio_queue, ^{
     OSStatus e = input ? [a setUpInput:open] : [a setUp:open sample:sample];
     if (e == noErr) return;
     LOG("client %d: audio stream %u: AudioUnit setup failed (%d)", pid, open.stream_id, (int)e);
@@ -3676,7 +3763,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
       uint32_t stream = m->stream_id;
       pid_t pid = self.pid;
       __weak WsdClient *weakSelf = self;
-      dispatch_async(g_audio_queue, ^{
+      dispatch_async(a.input ? g_audio_input_queue : g_audio_queue, ^{
         OSStatus e = [a startUnit];
         if (e == noErr) return;
         LOG("client %d: audio stream %u: start failed (%d)", pid, stream, (int)e);
@@ -3688,7 +3775,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
     } else if (type == WSD_AUDIO_STOP) {
       atomic_store_explicit(&a.rt->running, 0, memory_order_release); /* silence from the next render on */
       audio_clock_leave(a);
-      dispatch_async(g_audio_queue, ^{ [a stopUnit]; });
+      dispatch_async(a.input ? g_audio_input_queue : g_audio_queue, ^{ [a stopUnit]; });
     } else if (type == WSD_AUDIO_RESET) {
       if (a.input) { [self error:type code:-EINVAL]; break; } /* the client reads the ring: it resets it itself */
       _Atomic uint64_t *wp = (_Atomic uint64_t *)&a.rt->ring->write_frames;
@@ -3697,7 +3784,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
     } else {
       [self.audio removeObjectForKey:@(m->stream_id)];
       audio_clock_leave(a);
-      dispatch_async(g_audio_queue, ^{ [a teardown]; });
+      dispatch_async(a.input ? g_audio_input_queue : g_audio_queue, ^{ [a teardown]; });
     }
     break;
   }
@@ -3750,7 +3837,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
     NSWindow *nw = best.window;
     if (m->kind == 4) {
       /* the AppKit calls behind the title bar, its buttons and the Dock: the delegate sees what a user does */
-      double top = NSMaxY(primary_screen().frame);
+      double top = NSMaxY(primary_screen_metrics().frame);
       NSRect f = nw.frame;
       switch (m->a) {
       case WSD_DEBUG_WINDOW_MOVE: [nw setFrameTopLeftPoint:NSMakePoint(m->b, top - m->reserved)]; break;
@@ -3804,7 +3891,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
        * window's client), without moving it */
       if (m->kind == 6) {
         CGPoint g = warp_point(best.client, (int32_t)m->a, (int32_t)m->b);
-        p = [nw convertPointFromScreen:NSMakePoint(g.x, NSMaxY(primary_screen().frame) - g.y)];
+        p = [nw convertPointFromScreen:NSMakePoint(g.x, NSMaxY(primary_screen_metrics().frame) - g.y)];
       }
       NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:p modifierFlags:0 timestamp:t
                                 windowNumber:nw.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
@@ -3858,6 +3945,10 @@ static void maybe_apply_app_icon(WsdClient *client) {
     o.pendingSerial = m->present.serial;
     o.pendingClientNs = m->present.client_time_ns;
     o.pendingReceivedNs = rx;
+    if (g_immediate_present && o.unpresentedDrawables == 0 && !o.fgRealPending &&
+        o.window.visible && (o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+      [o tickPlane];
+    }
     break;
   }
   case WSD_PRESENT_REGION2: {
@@ -3901,6 +3992,10 @@ static void maybe_apply_app_icon(WsdClient *client) {
     o.pendingSerial = m->region.present.serial;
     o.pendingClientNs = m->region.present.client_time_ns;
     o.pendingReceivedNs = rx;
+    if (g_immediate_present && o.unpresentedDrawables == 0 && !o.fgRealPending &&
+        o.window.visible && (o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+      [o tickPlane];
+    }
     break;
   }
   case WSD_SET_TITLE: {
@@ -4125,6 +4220,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
  * (-applicationDidChangeScreenParameters:). A work area alone (the Dock shown or hidden) is not news: the client
  * gives the game the whole screen. */
 static BOOL screens_changed(void) {
+  invalidate_primary_screen_cache();
   struct wsd_hello_reply r = display_info();
   BOOL rescaled = r.backing_scale_x1000 != g_display.backing_scale_x1000 ||
                   r.display_width_px != g_display.display_width_px || r.display_height_px != g_display.display_height_px;
@@ -4154,7 +4250,7 @@ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height)
     return;
   }
   WsdScale base = scale_at(nil, NO);
-  NSSize pt = primary_screen().frame.size;
+  NSSize pt = primary_screen_metrics().frame.size;
   uint32_t native_w = (uint32_t)lround(pt.width * base.x), native_h = (uint32_t)lround(pt.height * base.y);
   uint32_t want_w = width && width < native_w ? width : 0, want_h = height && height < native_h ? height : 0;
   WsdScale old = backing_scale_xy(nil);
@@ -4470,7 +4566,16 @@ int main(int argc, char **argv) {
     }
     if (!g_headless && g_render_fraction != g_render_percent / 100.0)
       LOG("per-application guest render fraction %.6f", g_render_fraction);
+    const char *imm_env = getenv("WSD_IMMEDIATE_PRESENT");
+    if (imm_env && !strcmp(imm_env, "0")) g_immediate_present = NO;
+    const char *maxd_env = getenv("WSD_MAX_DRAWABLES");
+    if (maxd_env && *maxd_env) {
+      int md = atoi(maxd_env);
+      if (md == 2 || md == 3) g_overlay_max_drawables = (NSUInteger)md;
+    }
     g_audio_queue = dispatch_queue_create("wsd.audio", DISPATCH_QUEUE_SERIAL);
+    g_audio_input_queue = dispatch_queue_create(
+        "wsd.audio.input", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     /* as urgent as the game's own sound: its turns are a few loads and stores */
     g_audio_clock_queue = dispatch_queue_create(
         "wsd.audio.clock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -4554,6 +4659,7 @@ int main(int argc, char **argv) {
      * (-[WineApplicationController transformProcessToForeground:]). Idle system sleep stays allowed. */
     g_app_nap_off = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                                                                  reason:@"Running a Windows game"];
+    CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, NULL);
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
                                                       object:nil queue:NSOperationQueue.mainQueue
                                                   usingBlock:^(NSNotification *note) {
@@ -4586,12 +4692,13 @@ int main(int argc, char **argv) {
     });
     dispatch_resume(clip_timer);
 
+    struct WsdPrimaryScreenCache pm0 = primary_screen_metrics();
     LOG("listening on %s (pid %d, device %s, max %ld Hz)", path, getpid(),
         g_headless ? "headless" : (g_dev.name.UTF8String ?: "none"),
-        (long)primary_screen().maximumFramesPerSecond);
+        (long)pm0.maximumFramesPerSecond);
     struct wsd_hello_reply shown = display_info();
     LOG("render percent: requested %s, applied %d; the screen's scale %.3f reaches the clients as %.3f (desktop %ux%u px)",
-        render_percent ?: "none", g_render_percent, primary_screen().backingScaleFactor, backing_scale(nil),
+        render_percent ?: "none", g_render_percent, pm0.backingScaleFactor, backing_scale(nil),
         shown.display_width_px, shown.display_height_px);
     [NSApp run];
   }
