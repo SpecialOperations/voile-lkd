@@ -686,6 +686,80 @@ LT_TEST(fast_path_vs_wait_all_race)
     for (int i = 0; i < 4; i++) SC(T, close, (uint64_t)ev[i]);
 }
 
+struct dup_race_arg {
+    lkd_task *t;
+    int ev;
+    int k;
+    _Atomic int stop;
+};
+static void *dup_wait_worker(void *arg)
+{
+    struct dup_race_arg *a = arg;
+    lkd_set_current(a->t);
+    int dup2[2] = { a->ev, a->ev };
+    while (!atomic_load(&a->stop)) {
+        uint32_t idx = 99;
+        wait_as(a->t, a->k, 0, dup2, 2, 0, 1, 0, &idx);
+        wait_as(a->t, a->k, 0, &a->ev, 1, 0, 1, a->ev, &idx);
+    }
+    return NULL;
+}
+
+LT_TEST(dup_fd_wait_any_vs_event_set_race)
+{
+    int ev = create_event(1, 0);
+    LT_CHECK(ev >= 0);
+    struct dup_race_arg arg = { .t = fake_make_thread(T), .ev = ev, .k = 10 };
+    pthread_t th;
+    LT_EQ(pthread_create(&th, NULL, dup_wait_worker, &arg), 0);
+    for (int round = 0; round < 1500; round++) {
+        uint32_t prev = 0, man = 0, sig = 0;
+        LT_EQ(op1(ev, EVENT_RESET, 0, &prev), 0);
+        LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+        LT_EQ(read2(ev, EVENT_READ, &man, &sig), 0);
+        LT_EQ(sig, 1);
+    }
+    atomic_store(&arg.stop, 1);
+    pthread_join(th, NULL);
+
+    /* Queued blocking WAIT_ANY with duplicate object fds and alert == obj wakes cleanly on EVENT_SET. */
+    int aut = create_event(0, 0);
+    LT_CHECK(aut >= 0);
+    int dup2[2] = { aut, aut };
+    struct w w;
+    w_start(&w, 1, 0, dup2, 2, 1, -1);
+    uint32_t prev = 99;
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    w_join(&w);
+    LT_EQ(w.ret, 0);
+    LT_EQ(w.index, 0);
+
+    struct w wa;
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 2; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = aut;
+    wa.fds[0] = aut;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 0);
+
+    /* Subsequent uncontended fast-path SET/WAIT/RESET works without stuck EV_SLOW_LOCK or nwait. */
+    uint32_t idx = 99, man = 0, sig = 0;
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    LT_EQ(prev, 0);
+    LT_EQ(wait_any(&aut, 1, 1, &idx), 0);
+    LT_EQ(idx, 0);
+    LT_EQ(read2(aut, EVENT_READ, &man, &sig), 0);
+    LT_EQ(sig, 0);
+
+    SC(T, close, (uint64_t)aut);
+    SC(T, close, (uint64_t)ev);
+}
+
 int main(void)
 {
     procfs_fixture();
@@ -705,5 +779,6 @@ int main(void)
     LT_RUN(fast_path_event_set_reset_wait_uncontended);
     LT_RUN(sharded_parallel_events_stress);
     LT_RUN(fast_path_vs_wait_all_race);
+    LT_RUN(dup_fd_wait_any_vs_event_set_race);
     return lt_finish();
 }
