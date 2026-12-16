@@ -221,13 +221,14 @@ static void gamepad_removed(SDL_JoystickID which) {
   broadcast(SI_EV_REMOVED, &msg, sizeof(msg));
 }
 
-/* Sends the gamepad's state when it differs from what the clients have. */
-static void send_state(struct gamepad *g) {
+/* Sends the gamepad's state when it differs from what the clients have. Returns 1 if sent, 0 otherwise. */
+static int send_state(struct gamepad *g) {
   struct si_ev_state state = shown_state(g);
   g->axes_moved = 0;
-  if (!memcmp(&state, &g->sent, sizeof(state))) return;
+  if (!memcmp(&state, &g->sent, sizeof(state))) return 0;
   g->sent = state;
   broadcast(SI_EV_STATE, &g->sent, sizeof(g->sent));
+  return 1;
 }
 
 /* Whether what runs every `ms` at most is due: `last` keeps when it last ran. */
@@ -289,10 +290,10 @@ static void gamepad_event(const SDL_Event *ev) {
 }
 
 static int send_axis_moves(void) {
-  int moved = 0;
+  int sent = 0;
   for (int i = 0; i < MAX_GAMEPADS; i++)
-    if (gamepads[i].pad && gamepads[i].axes_moved) { send_state(&gamepads[i]); moved++; }
-  return moved;
+    if (gamepads[i].pad && gamepads[i].axes_moved) sent += send_state(&gamepads[i]);
+  return sent;
 }
 
 static void handle_message(struct client *c, const struct si_hdr *hdr, const uint8_t *payload) {
@@ -453,7 +454,12 @@ int main(int argc, char **argv) {
     }
 
     /* GameController.framework reports on the main run loop. */
-    if (game_controller) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    if (game_controller) {
+      for (int nsrc = 0;
+           nsrc < 64 && CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) == kCFRunLoopRunHandledSource;
+           nsrc++)
+        ;
+    }
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
       active = 1;
