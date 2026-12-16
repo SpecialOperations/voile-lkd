@@ -34,7 +34,6 @@
 #include <IOSurface/IOSurface.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
-#include <objc/message.h>
 #include <pthread.h>
 #include "wsd_protocol.h"
 
@@ -45,6 +44,10 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 #define LOG(...) do { fprintf(stderr, "wsd: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 static id<MTLDevice> g_dev;
+
+@protocol WsdMTLDeviceSPI <NSObject>
+- (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)port;
+@end
 
 extern kern_return_t bootstrap_register2(mach_port_t bp, const char *service_name, mach_port_t sp, uint64_t flags);
 
@@ -63,6 +66,7 @@ struct wsd_mach_wire_msg {
 };
 
 struct wsd_mach_stash_entry {
+  pid_t sender_pid;
   uint64_t token;
   uint32_t kind;
   mach_port_t port;
@@ -79,19 +83,18 @@ static size_t g_mach_stash_next;
 
 static void wsd_mach_dealloc_send(mach_port_t port) {
   if (port == MACH_PORT_NULL || port == MACH_PORT_DEAD) return;
-  mach_port_urefs_t refs = 0;
-  if (mach_port_get_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS && refs > 0)
-    mach_port_deallocate(mach_task_self(), port);
+  mach_port_deallocate(mach_task_self(), port);
 }
 
-static void wsd_mach_stash_put(uint64_t token, uint32_t kind, mach_port_t port) {
-  if (!token || port == MACH_PORT_NULL || port == MACH_PORT_DEAD) {
+static void wsd_mach_stash_put(pid_t sender_pid, uint64_t token, uint32_t kind, mach_port_t port) {
+  if (sender_pid <= 0 || !token || port == MACH_PORT_NULL || port == MACH_PORT_DEAD) {
     wsd_mach_dealloc_send(port);
     return;
   }
   pthread_mutex_lock(&g_mach_lock);
   for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
-    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+    if (g_mach_stash[i].sender_pid == sender_pid &&
+        g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
         g_mach_stash[i].port != MACH_PORT_NULL) {
       wsd_mach_dealloc_send(g_mach_stash[i].port);
       g_mach_stash[i].port = port;
@@ -99,24 +102,38 @@ static void wsd_mach_stash_put(uint64_t token, uint32_t kind, mach_port_t port) 
       return;
     }
   }
-  size_t idx = g_mach_stash_next % WSD_MACH_STASH_CAP;
-  g_mach_stash_next++;
-  if (g_mach_stash[idx].port != MACH_PORT_NULL)
+  size_t start = g_mach_stash_next % WSD_MACH_STASH_CAP;
+  size_t idx = start;
+  BOOL found_empty = NO;
+  for (size_t n = 0; n < WSD_MACH_STASH_CAP; n++) {
+    size_t cand = (start + n) % WSD_MACH_STASH_CAP;
+    if (g_mach_stash[cand].port == MACH_PORT_NULL) {
+      idx = cand;
+      found_empty = YES;
+      break;
+    }
+  }
+  if (!found_empty) {
     wsd_mach_dealloc_send(g_mach_stash[idx].port);
+  }
+  g_mach_stash[idx].sender_pid = sender_pid;
   g_mach_stash[idx].token = token;
   g_mach_stash[idx].kind = kind;
   g_mach_stash[idx].port = port;
+  g_mach_stash_next = (idx + 1) % WSD_MACH_STASH_CAP;
   pthread_mutex_unlock(&g_mach_lock);
 }
 
-static mach_port_t wsd_mach_stash_pop(uint64_t token, uint32_t kind) {
-  if (!token) return MACH_PORT_NULL;
+static mach_port_t wsd_mach_stash_pop(pid_t sender_pid, uint64_t token, uint32_t kind) {
+  if (sender_pid <= 0 || !token) return MACH_PORT_NULL;
   mach_port_t out = MACH_PORT_NULL;
   pthread_mutex_lock(&g_mach_lock);
   for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
-    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+    if (g_mach_stash[i].sender_pid == sender_pid &&
+        g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
         g_mach_stash[i].port != MACH_PORT_NULL) {
       out = g_mach_stash[i].port;
+      g_mach_stash[i].sender_pid = 0;
       g_mach_stash[i].token = 0;
       g_mach_stash[i].kind = 0;
       g_mach_stash[i].port = MACH_PORT_NULL;
@@ -127,10 +144,25 @@ static mach_port_t wsd_mach_stash_pop(uint64_t token, uint32_t kind) {
   return out;
 }
 
+static void wsd_mach_stash_purge_pid(pid_t sender_pid) {
+  if (sender_pid <= 0) return;
+  pthread_mutex_lock(&g_mach_lock);
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].sender_pid == sender_pid && g_mach_stash[i].port != MACH_PORT_NULL) {
+      wsd_mach_dealloc_send(g_mach_stash[i].port);
+      g_mach_stash[i].sender_pid = 0;
+      g_mach_stash[i].token = 0;
+      g_mach_stash[i].kind = 0;
+      g_mach_stash[i].port = MACH_PORT_NULL;
+    }
+  }
+  pthread_mutex_unlock(&g_mach_lock);
+}
+
 static void wsd_mach_init(void) {
   if (g_mach_recv_port != MACH_PORT_NULL) return;
   g_mach_caps = WSD_MACH_CAP_IOSURFACE;
-  if (g_dev && [g_dev respondsToSelector:NSSelectorFromString(@"newSharedEventWithMachPort:")])
+  if (g_dev && [g_dev respondsToSelector:@selector(newSharedEventWithMachPort:)])
     g_mach_caps |= WSD_MACH_CAP_SHARED_EVENT;
   if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_mach_recv_port) != KERN_SUCCESS) {
     g_mach_recv_port = MACH_PORT_NULL;
@@ -155,25 +187,45 @@ static void wsd_mach_init(void) {
   g_mach_queue = dispatch_queue_create("wsd.mach.recv", DISPATCH_QUEUE_SERIAL);
   g_mach_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, g_mach_recv_port, 0, g_mach_queue);
   dispatch_source_set_event_handler(g_mach_src, ^{
+    const mach_msg_option_t rcv_opts = MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+                                     MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
+                                     MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+    const uid_t my_uid = getuid();
     for (;;) {
       union {
         struct wsd_mach_wire_msg msg;
         uint8_t raw[1024];
       } buf;
       memset(&buf, 0, sizeof(buf));
-      mach_msg_return_t mr = mach_msg(&buf.msg.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+      mach_msg_return_t mr = mach_msg(&buf.msg.hdr, rcv_opts, 0,
                                       sizeof(buf), g_mach_recv_port, 0, MACH_PORT_NULL);
       if (mr == MACH_RCV_TIMED_OUT) break;
       if (mr != KERN_SUCCESS) {
         LOG("mach_msg recv error 0x%x", mr);
         break;
       }
-      if (buf.msg.hdr.msgh_id == WSD_MACH_MSG_ID &&
+      size_t trailer_off = round_msg(buf.msg.hdr.msgh_size);
+      mach_msg_audit_trailer_t trailer;
+      BOOL trailer_ok = NO;
+      if (trailer_off <= sizeof(buf) && sizeof(buf) - trailer_off >= sizeof(trailer)) {
+        memcpy(&trailer, buf.raw + trailer_off, sizeof(trailer));
+        trailer_ok = (trailer.msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0 &&
+                      trailer.msgh_trailer_size >= sizeof(trailer));
+      }
+      uid_t sender_euid = trailer_ok ? (uid_t)trailer.msgh_audit.val[1] : (uid_t)-1;
+      pid_t audit_pid = trailer_ok ? (pid_t)trailer.msgh_audit.val[5] : -1;
+      if (trailer_ok && sender_euid == my_uid && audit_pid > 0 &&
+          buf.msg.hdr.msgh_id == WSD_MACH_MSG_ID &&
           (buf.msg.hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
           buf.msg.hdr.msgh_size >= sizeof(struct wsd_mach_wire_msg) &&
-          buf.msg.body.msgh_descriptor_count >= 1 &&
-          buf.msg.port_desc.type == MACH_MSG_PORT_DESCRIPTOR) {
-        wsd_mach_stash_put(buf.msg.token, buf.msg.kind, buf.msg.port_desc.name);
+          buf.msg.body.msgh_descriptor_count == 1 &&
+          buf.msg.port_desc.type == MACH_MSG_PORT_DESCRIPTOR &&
+          buf.msg.port_desc.disposition == MACH_MSG_TYPE_PORT_SEND &&
+          (buf.msg.kind == WSD_MACH_KIND_IOSURFACE || buf.msg.kind == WSD_MACH_KIND_SHARED_EVENT)) {
+        mach_port_t got = buf.msg.port_desc.name;
+        buf.msg.hdr.msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
+        mach_msg_destroy(&buf.msg.hdr);
+        wsd_mach_stash_put(audit_pid, buf.msg.token, buf.msg.kind, got);
       } else {
         mach_msg_destroy(&buf.msg.hdr);
       }
@@ -817,9 +869,20 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
 @property uint64_t vrMicReadPos;
 @property double vrMicPhase;
 @property uint32_t vrMicFormat;
+@property uint32_t vrMicProducerPid;
+@property uint8_t *vrMicOutBuf;
+@property uint32_t vrMicOutBufCap;
 @property(strong) dispatch_source_t vrMicTimer;
 @end
 @implementation WsdAudio
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _vpioSlot = -1;
+    _vrMicFd = -1;
+  }
+  return self;
+}
 /* On g_audio_queue: attach an output stream to the shared VoiceProcessingIO hub (Bus 0 stereo AEC reference). */
 - (OSStatus)setUpVpioOutput:(struct wsd_audio_open)o sample:(uint32_t)sample {
   OSStatus e = vpio_ensure();
@@ -937,104 +1000,157 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   return e;
 }
 - (void)closeVrMicShm {
-  if (self.vrMicTimer) {
-    dispatch_source_cancel(self.vrMicTimer);
-    self.vrMicTimer = nil;
-  }
-  if (self.vrMicShm) {
-    munmap(self.vrMicShm, sizeof(struct obelisk_vr_mic_shm));
-    self.vrMicShm = NULL;
-  }
-  if (self.vrMicFd >= 0) {
-    close(self.vrMicFd);
-    self.vrMicFd = -1;
-  }
+  if (!self.vrMic && !self.vrMicShm && !self.vrMicTimer && self.vrMicFd < 0) return;
   self.vrMic = NO;
+  dispatch_source_t timer = self.vrMicTimer;
+  self.vrMicTimer = nil;
+  if (timer) {
+    /* Cancel handler on g_audio_clock_queue runs strictly after any in-flight vrMicTick: finishes. */
+    self.vrMicShm = NULL;
+    self.vrMicFd = -1;
+    dispatch_source_cancel(timer);
+  } else {
+    if (self.vrMicShm) {
+      munmap(self.vrMicShm, sizeof(struct obelisk_vr_mic_shm));
+      self.vrMicShm = NULL;
+    }
+    if (self.vrMicFd >= 0) {
+      close(self.vrMicFd);
+      self.vrMicFd = -1;
+    }
+  }
 }
-- (void)vrMicTick {
-  struct obelisk_vr_mic_shm *shm = self.vrMicShm;
+- (void)vrMicTick:(struct obelisk_vr_mic_shm *)shm {
   struct wsd_audio_rt *rt = self.rt;
-  if (!shm || !rt) return;
-  if (atomic_load_explicit((_Atomic uint32_t *)&shm->magic, memory_order_relaxed) != OBELISK_VR_MIC_MAGIC ||
+  uint8_t *outBuf = self.vrMicOutBuf;
+  uint32_t outCap = self.vrMicOutBufCap;
+  if (!shm || !rt || !outBuf || !outCap) return;
+  if (atomic_load_explicit((_Atomic uint32_t *)&shm->magic, memory_order_acquire) != OBELISK_VR_MIC_MAGIC ||
+      atomic_load_explicit((_Atomic uint32_t *)&shm->version, memory_order_acquire) != OBELISK_VR_MIC_VERSION ||
+      atomic_load_explicit((_Atomic uint32_t *)&shm->ring_frames, memory_order_acquire) != OBELISK_VR_MIC_RING_FRAMES ||
       atomic_load_explicit((_Atomic uint32_t *)&shm->active, memory_order_acquire) == 0)
     return;
+  uint32_t shmRate = atomic_load_explicit((_Atomic uint32_t *)&shm->rate, memory_order_acquire);
+  uint32_t shmChannels = atomic_load_explicit((_Atomic uint32_t *)&shm->channels, memory_order_acquire);
+  if (shmRate < 4000u || shmRate > 384000u || shmChannels != 1u) return;
+
+  uint32_t prodPid = atomic_load_explicit((_Atomic uint32_t *)&shm->producer_pid, memory_order_acquire);
   uint64_t w = atomic_load_explicit((_Atomic uint64_t *)&shm->write_frames, memory_order_acquire);
-  if (w <= self.vrMicReadPos) return;
+  if (prodPid != self.vrMicProducerPid || w < self.vrMicReadPos) {
+    self.vrMicProducerPid = prodPid;
+    self.vrMicReadPos = w;
+    self.vrMicPhase = 0.0;
+    atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, w, memory_order_release);
+    return;
+  }
+  if (w == self.vrMicReadPos) return;
   uint64_t avail = w - self.vrMicReadPos;
   if (avail > OBELISK_VR_MIC_RING_FRAMES) {
     self.vrMicReadPos = w - OBELISK_VR_MIC_RING_FRAMES;
+    self.vrMicPhase = 0.0;
     avail = OBELISK_VR_MIC_RING_FRAMES;
   }
   if (!atomic_load_explicit(&rt->running, memory_order_acquire)) {
     self.vrMicReadPos = w;
+    self.vrMicPhase = 0.0;
     atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, w, memory_order_release);
     return;
   }
+  uint64_t readStart = self.vrMicReadPos;
   uint32_t inN = avail > 2048 ? 2048 : (uint32_t)avail;
   int16_t inBuf[2048];
-  uint32_t r0 = (uint32_t)(self.vrMicReadPos % OBELISK_VR_MIC_RING_FRAMES);
+  uint32_t r0 = (uint32_t)(readStart % OBELISK_VR_MIC_RING_FRAMES);
   uint32_t first = OBELISK_VR_MIC_RING_FRAMES - r0;
   if (first > inN) first = inN;
   memcpy(inBuf, (const void *)&shm->samples[r0], first * sizeof(int16_t));
   if (inN > first)
     memcpy(inBuf + first, (const void *)&shm->samples[0], (inN - first) * sizeof(int16_t));
-  self.vrMicReadPos += inN;
-  atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, self.vrMicReadPos, memory_order_release);
 
-  uint32_t outCap = (uint32_t)ceil((double)inN * (double)rt->rate / 48000.0) + 16;
-  if (outCap > 4096) outCap = 4096;
-  uint8_t outBuf[4096 * 8 * 4];
-  uint32_t outCount = 0;
-  if (rt->rate == 48000) {
-    outCount = inN < outCap ? inN : outCap;
-  } else {
-    double step = 48000.0 / (double)rt->rate;
-    double ph = self.vrMicPhase;
-    while (ph < (double)inN && outCount < outCap) {
-      outCount++;
-      ph += step;
-    }
+  atomic_thread_fence(memory_order_acquire);
+  uint64_t wAfter = atomic_load_explicit((_Atomic uint64_t *)&shm->write_frames, memory_order_acquire);
+  uint32_t pidAfter = atomic_load_explicit((_Atomic uint32_t *)&shm->producer_pid, memory_order_acquire);
+  if (pidAfter != prodPid || wAfter < readStart || (wAfter - readStart) > OBELISK_VR_MIC_RING_FRAMES) {
+    self.vrMicProducerPid = pidAfter;
+    self.vrMicReadPos = wAfter;
+    self.vrMicPhase = 0.0;
+    atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, wAfter, memory_order_release);
+    return;
   }
-  double step = rt->rate == 48000 ? 1.0 : 48000.0 / (double)rt->rate;
-  double ph = self.vrMicPhase;
+
+  uint32_t outCount = 0;
+  uint32_t consumed = 0;
   uint32_t ch = rt->channels;
   uint32_t fmt = self.vrMicFormat;
   uint32_t sampleBytes = rt->frame_bytes / ch;
-  for (uint32_t i = 0; i < outCount; i++) {
-    int32_t s16;
-    if (rt->rate == 48000) {
-      s16 = inBuf[i];
-    } else {
+  if (rt->rate == shmRate) {
+    outCount = inN < outCap ? inN : outCap;
+    consumed = outCount;
+    for (uint32_t i = 0; i < outCount; i++) {
+      int32_t s16 = inBuf[i];
+      for (uint32_t c = 0; c < ch; c++) {
+        uint8_t *dst = outBuf + ((size_t)i * ch + c) * sampleBytes;
+        if (fmt == WSD_AUDIO_S16) {
+          int16_t v = (int16_t)s16;
+          memcpy(dst, &v, 2);
+        } else if (fmt == WSD_AUDIO_F32) {
+          float v = (float)s16 / 32768.0f;
+          memcpy(dst, &v, 4);
+        } else if (fmt == WSD_AUDIO_S32) {
+          uint32_t v = (uint32_t)s16 << 16;
+          memcpy(dst, &v, 4);
+        } else if (fmt == WSD_AUDIO_S24) {
+          uint32_t v = (uint32_t)s16 << 8;
+          dst[0] = (uint8_t)(v & 0xFFu);
+          dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+          dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+        } else { /* WSD_AUDIO_U8 */
+          dst[0] = (uint8_t)(((uint32_t)(s16 + 32768)) >> 8);
+        }
+      }
+    }
+    self.vrMicPhase = 0.0;
+  } else {
+    double step = (double)shmRate / (double)rt->rate;
+    double ph = self.vrMicPhase;
+    if (!isfinite(ph) || ph < 0.0) ph = 0.0;
+    while (ph < (double)inN && outCount < outCap) {
       uint32_t idx = (uint32_t)ph;
       if (idx >= inN) idx = inN - 1;
       uint32_t nxt = idx + 1 < inN ? idx + 1 : idx;
       double f = ph - (double)idx;
-      s16 = (int32_t)lrint((1.0 - f) * (double)inBuf[idx] + f * (double)inBuf[nxt]);
+      long val = lrint((1.0 - f) * (double)inBuf[idx] + f * (double)inBuf[nxt]);
+      if (val < -32768) val = -32768;
+      else if (val > 32767) val = 32767;
+      int32_t s16 = (int32_t)val;
+      for (uint32_t c = 0; c < ch; c++) {
+        uint8_t *dst = outBuf + ((size_t)outCount * ch + c) * sampleBytes;
+        if (fmt == WSD_AUDIO_S16) {
+          int16_t v = (int16_t)s16;
+          memcpy(dst, &v, 2);
+        } else if (fmt == WSD_AUDIO_F32) {
+          float v = (float)s16 / 32768.0f;
+          memcpy(dst, &v, 4);
+        } else if (fmt == WSD_AUDIO_S32) {
+          uint32_t v = (uint32_t)s16 << 16;
+          memcpy(dst, &v, 4);
+        } else if (fmt == WSD_AUDIO_S24) {
+          uint32_t v = (uint32_t)s16 << 8;
+          dst[0] = (uint8_t)(v & 0xFFu);
+          dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+          dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+        } else { /* WSD_AUDIO_U8 */
+          dst[0] = (uint8_t)(((uint32_t)(s16 + 32768)) >> 8);
+        }
+      }
+      outCount++;
       ph += step;
     }
-    for (uint32_t c = 0; c < ch; c++) {
-      uint8_t *dst = outBuf + ((size_t)i * ch + c) * sampleBytes;
-      if (fmt == WSD_AUDIO_S16) {
-        int16_t v = (int16_t)s16;
-        memcpy(dst, &v, 2);
-      } else if (fmt == WSD_AUDIO_F32) {
-        float v = (float)s16 / 32768.0f;
-        memcpy(dst, &v, 4);
-      } else if (fmt == WSD_AUDIO_S32) {
-        int32_t v = s16 << 16;
-        memcpy(dst, &v, 4);
-      } else if (fmt == WSD_AUDIO_S24) {
-        int32_t v = s16 << 8;
-        dst[0] = (uint8_t)(v & 0xFF);
-        dst[1] = (uint8_t)((v >> 8) & 0xFF);
-        dst[2] = (uint8_t)((v >> 16) & 0xFF);
-      } else { /* WSD_AUDIO_U8 */
-        dst[0] = (uint8_t)((s16 >> 8) + 128);
-      }
-    }
+    consumed = (ph >= (double)inN) ? inN : (uint32_t)floor(ph);
+    self.vrMicPhase = ph - (double)consumed;
+    if (self.vrMicPhase < 0.0) self.vrMicPhase = 0.0;
   }
-  self.vrMicPhase = rt->rate == 48000 ? 0.0 : (ph - (double)inN);
-  if (self.vrMicPhase < 0.0) self.vrMicPhase = 0.0;
+  self.vrMicReadPos = readStart + consumed;
+  atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, self.vrMicReadPos, memory_order_release);
   if (outCount) audio_ring_push(rt, outBuf, outCount);
 }
 - (BOOL)trySetUpVrMicInput:(struct wsd_audio_open)o {
@@ -1042,10 +1158,11 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   if (getenv("WSD_DISABLE_VR_MIC_SHM")) return NO;
   char shmPath[128];
   snprintf(shmPath, sizeof(shmPath), "/tmp/obelisk-vr-mic-%u.shm", (unsigned)getuid());
-  int fd = open(shmPath, O_RDWR | O_CLOEXEC);
+  int fd = open(shmPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return NO;
   struct stat st;
-  if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(struct obelisk_vr_mic_shm)) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 0022) != 0 || (size_t)st.st_size < sizeof(struct obelisk_vr_mic_shm)) {
     close(fd);
     return NO;
   }
@@ -1055,32 +1172,57 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
     return NO;
   }
   struct obelisk_vr_mic_shm *shm = p;
+  uint32_t magic = atomic_load_explicit((_Atomic uint32_t *)&shm->magic, memory_order_acquire);
+  uint32_t version = atomic_load_explicit((_Atomic uint32_t *)&shm->version, memory_order_acquire);
+  uint32_t ringFrames = atomic_load_explicit((_Atomic uint32_t *)&shm->ring_frames, memory_order_acquire);
+  uint32_t shmRate = atomic_load_explicit((_Atomic uint32_t *)&shm->rate, memory_order_acquire);
+  uint32_t shmChannels = atomic_load_explicit((_Atomic uint32_t *)&shm->channels, memory_order_acquire);
+  uint32_t active = atomic_load_explicit((_Atomic uint32_t *)&shm->active, memory_order_acquire);
+  uint32_t prodPid = atomic_load_explicit((_Atomic uint32_t *)&shm->producer_pid, memory_order_acquire);
   uint64_t hb = atomic_load_explicit((_Atomic uint64_t *)&shm->heartbeat_ns, memory_order_acquire);
   uint64_t now = now_ns();
-  BOOL alive = shm->magic == OBELISK_VR_MIC_MAGIC &&
-               shm->version == OBELISK_VR_MIC_VERSION &&
-               shm->ring_frames == OBELISK_VR_MIC_RING_FRAMES &&
-               atomic_load_explicit((_Atomic uint32_t *)&shm->active, memory_order_acquire) != 0 &&
-               ((hb != 0 && now >= hb && (now - hb) < 500000000ULL) || (hb == 0 && shm->producer_pid > 0));
+  BOOL prodAlive = prodPid > 0 && (kill((pid_t)prodPid, 0) == 0 || errno == EPERM);
+  BOOL alive = magic == OBELISK_VR_MIC_MAGIC &&
+               version == OBELISK_VR_MIC_VERSION &&
+               ringFrames == OBELISK_VR_MIC_RING_FRAMES &&
+               shmRate >= 4000u && shmRate <= 384000u &&
+               shmChannels == 1u &&
+               active != 0 &&
+               ((hb != 0 && now >= hb && (now - hb) < 500000000ULL) || (hb == 0 && prodAlive));
   if (!alive) {
     munmap(p, sizeof(struct obelisk_vr_mic_shm));
     close(fd);
     return NO;
   }
+  uint32_t outCap = 4096;
+  uint8_t *outBuf = calloc(outCap, o.frame_bytes);
+  if (!outBuf) {
+    munmap(p, sizeof(struct obelisk_vr_mic_shm));
+    close(fd);
+    return NO;
+  }
+  self.vrMicOutBuf = outBuf;
+  self.vrMicOutBufCap = outCap;
   self.vrMicFd = fd;
   self.vrMicShm = shm;
+  self.vrMicProducerPid = prodPid;
   self.vrMicReadPos = atomic_load_explicit((_Atomic uint64_t *)&shm->write_frames, memory_order_acquire);
   self.vrMicPhase = 0.0;
   self.vrMicFormat = o.format;
   self.vrMic = YES;
   __weak WsdAudio *wa = self;
-  self.vrMicTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_audio_clock_queue);
-  dispatch_source_set_timer(self.vrMicTimer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_audio_clock_queue);
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
                             10 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
-  dispatch_source_set_event_handler(self.vrMicTimer, ^{ [wa vrMicTick]; });
-  dispatch_resume(self.vrMicTimer);
-  LOG("audio input stream %u: direct VR mic SHM active (%s, producer pid %u)",
-      self.streamId, shmPath, shm->producer_pid);
+  dispatch_source_set_event_handler(timer, ^{ [wa vrMicTick:shm]; });
+  dispatch_source_set_cancel_handler(timer, ^{
+    munmap(shm, sizeof(struct obelisk_vr_mic_shm));
+    close(fd);
+  });
+  self.vrMicTimer = timer;
+  dispatch_resume(timer);
+  LOG("audio input stream %u: direct VR mic SHM active (%s, producer pid %u, %u Hz)",
+      self.streamId, shmPath, prodPid, shmRate);
   return YES;
 }
 /* On g_audio_queue: an AUHAL unit that captures the default input device in the client's rate. */
@@ -1210,6 +1352,8 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
  * g_audio_queue holds it until it ran, the teardown last. The clock holds a started stream until it is stopped. */
 - (void)dealloc {
   [self closeVrMicShm];
+  free(self.vrMicOutBuf);
+  self.vrMicOutBuf = NULL;
   if (self.map) munmap(self.map, self.mapLen);
   if (self.rt) { free(self.rt->scratch); free(self.rt->out); }
   free(self.rt);
@@ -1719,7 +1863,33 @@ static CAMetalLayer *make_metal_layer(void) {
 
 /* ---------------------------------------------------------------- windows and present */
 
+static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
+  if (!ev) return;
+  if (val > ev.signaledValue) ev.signaledValue = val;
+}
+
 @implementation WsdWindow
+- (void)signalPendingEventIfAny {
+  id<MTLSharedEvent> sigEv = self.pendingSignalEvent;
+  uint64_t sigVal = self.pendingSignalValue;
+  id<MTLSharedEvent> waitEv = self.pendingWaitEvent;
+  uint64_t waitVal = self.pendingWaitValue;
+  self.pendingWaitEvent = nil;
+  self.pendingSignalEvent = nil;
+  self.pendingWaitValue = 0;
+  self.pendingSignalValue = 0;
+  if (!sigEv) return;
+  if (waitEv && g_queue) {
+    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+    if (cb) {
+      [cb encodeWaitForEvent:waitEv value:waitVal];
+      [cb encodeSignalEvent:sigEv value:sigVal];
+      [cb commit];
+      return;
+    }
+  }
+  signal_event_monotonic(sigEv, sigVal);
+}
 - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
   [self.client send:type payload:p len:n extra:extra];
 }
@@ -2769,6 +2939,7 @@ static CAMetalLayer *make_metal_layer(void) {
   WsdWindow *o = self.overlay;
   if (!o) return;
   if (o.pendingBuffer) [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
+  [o signalPendingEventIfAny];
   o.pendingBuffer = nil;
   o.lastBuffer = nil;
   [o resetFrameGen];
@@ -2823,6 +2994,7 @@ static CAMetalLayer *make_metal_layer(void) {
   [self logState:"destroy"];
   [self removeOverlay];
   if (self.pendingBuffer) [self releaseBuffer:self.pendingBuffer serial:self.pendingSerial shown:NO];
+  [self signalPendingEventIfAny];
   self.pendingBuffer = nil;
   [self.link invalidate];
   self.link = nil;
@@ -2938,6 +3110,11 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   close(self.fd);
   LOG("client %d disconnected", self.pid);
   [g_clients removeObject:self];
+  BOOL samePidAlive = NO;
+  for (WsdClient *c in g_clients) {
+    if (!c.dead && c.pid == self.pid) { samePidAlive = YES; break; }
+  }
+  if (!samePidAlive) wsd_mach_stash_purge_pid(self.pid);
   for (WsdClient *c in g_clients) {
     if (c.windows.count > 0 && c.appIconImage) maybe_apply_app_icon(c);
   }
@@ -3229,7 +3406,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
 }
 
 - (void)attachSurface:(const struct wsd_buffer_attach_surface *)a {
-  mach_port_t port = wsd_mach_stash_pop(a->mach_token, WSD_MACH_KIND_IOSURFACE);
+  mach_port_t port = wsd_mach_stash_pop(self.pid, a->mach_token, WSD_MACH_KIND_IOSURFACE);
   MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
                       : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
                       : a->format == WSD_FMT_RGB10A2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatInvalid;
@@ -3247,6 +3424,12 @@ static void maybe_apply_app_icon(WsdClient *client) {
   if (!surf && a->iosurface_id) surf = IOSurfaceLookup(a->iosurface_id);
   if (!surf) {
     [self error:WSD_BUFFER_ATTACH_SURFACE code:-ENOENT];
+    return;
+  }
+  if (IOSurfaceGetWidth(surf) < a->width || IOSurfaceGetHeight(surf) < a->height ||
+      IOSurfaceGetBytesPerElement(surf) < 4) {
+    CFRelease(surf);
+    [self error:WSD_BUFFER_ATTACH_SURFACE code:-EINVAL];
     return;
   }
   WsdBuffer *b = [WsdBuffer new];
@@ -3447,19 +3630,18 @@ static void maybe_apply_app_icon(WsdClient *client) {
   }
   case WSD_EVENT_IMPORT: {
     NEED(wsd_event_import);
-    mach_port_t port = wsd_mach_stash_pop(m->mach_token, WSD_MACH_KIND_SHARED_EVENT);
+    mach_port_t port = wsd_mach_stash_pop(self.pid, m->mach_token, WSD_MACH_KIND_SHARED_EVENT);
     if (!m->event_id || self.events[@(m->event_id)] || port == MACH_PORT_NULL) {
       wsd_mach_dealloc_send(port);
       [self error:type code:port == MACH_PORT_NULL ? -ENOENT : -EINVAL];
       break;
     }
-    SEL sel = NSSelectorFromString(@"newSharedEventWithMachPort:");
-    if (!g_dev || ![g_dev respondsToSelector:sel]) {
+    if (!g_dev || ![g_dev respondsToSelector:@selector(newSharedEventWithMachPort:)]) {
       wsd_mach_dealloc_send(port);
       [self error:type code:-ENOTSUP];
       break;
     }
-    id<MTLSharedEvent> ev = ((id<MTLSharedEvent> (*)(id, SEL, mach_port_t))objc_msgSend)(g_dev, sel, port);
+    id<MTLSharedEvent> ev = [(id<WsdMTLDeviceSPI>)g_dev newSharedEventWithMachPort:port];
     wsd_mach_dealloc_send(port);
     if (!ev) { [self error:type code:-EIO]; break; }
     self.events[@(m->event_id)] = ev;
@@ -3670,12 +3852,9 @@ static void maybe_apply_app_icon(WsdClient *client) {
       [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
       o.replaced++;
     }
+    [o signalPendingEventIfAny];
     probe_frame(b, m->present.client_time_ns, rx);
     o.pendingBuffer = b;
-    o.pendingWaitEvent = nil;
-    o.pendingSignalEvent = nil;
-    o.pendingWaitValue = 0;
-    o.pendingSignalValue = 0;
     o.pendingSerial = m->present.serial;
     o.pendingClientNs = m->present.client_time_ns;
     o.pendingReceivedNs = rx;
@@ -3703,7 +3882,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
       [w frameShownAt:rx];
       [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
       [w releaseBuffer:b serial:m->region.present.serial shown:YES];
-      if (sigEv) sigEv.signaledValue = m->signal_value;
+      signal_event_monotonic(sigEv, m->signal_value);
       break;
     }
     WsdWindow *o = [w overlayAt:NSMakeRect(m->region.x, m->region.y, m->region.width, m->region.height)];
@@ -3712,6 +3891,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
       [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
       o.replaced++;
     }
+    [o signalPendingEventIfAny];
     probe_frame(b, m->region.present.client_time_ns, rx);
     o.pendingBuffer = b;
     o.pendingWaitEvent = waitEv;
