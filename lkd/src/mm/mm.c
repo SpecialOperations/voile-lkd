@@ -44,12 +44,14 @@ void mm_guard_gen_bump(lkd_mm *mm, uint64_t s, uint64_t e)
 void mm_wlock(lkd_mm *mm)
 {
     mrw_wrlock(&mm->vlock);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
     mm_guard_gen_bump_all(mm);
 }
 void mm_wunlock(lkd_mm *mm)
 {
     mm_guard_gen_bump_all(mm);
     mm_publish_vma_count(mm);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
     mrw_wrunlock(&mm->vlock);
 }
 /* The same for a change confined to [s, e): only the generations of its host pages move, so the load stubs of other
@@ -57,18 +59,25 @@ void mm_wunlock(lkd_mm *mm)
 void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
 {
     mrw_wrlock(&mm->vlock);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
     mm_guard_gen_bump(mm, s, e);
 }
 void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
 {
     mm_guard_gen_bump(mm, s, e);
     mm_publish_vma_count(mm);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
     mrw_wrunlock(&mm->vlock);
 }
-void mm_wlock_same(lkd_mm *mm) { mrw_wrlock(&mm->vlock); }
+void mm_wlock_same(lkd_mm *mm)
+{
+    mrw_wrlock(&mm->vlock);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
+}
 void mm_wunlock_same(lkd_mm *mm)
 {
     mm_publish_vma_count(mm);
+    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
     mrw_wrunlock(&mm->vlock);
 }
 lkd_mm *mm_of(lkd_task *t) { return t ? t->mm : NULL; }
@@ -183,7 +192,9 @@ lkd_mm *lkd_mm_create(void)
     atomic_init(&mm->refs, 1);
     pthread_mutex_init(&mm->lock, NULL);
     atomic_init(&mm->vlock.w, 0);
+    atomic_init(&mm->vma_gen, 0);
     vt_init(&mm->vt, mm_win.g_lo);
+    mm->vt.vma_gen = &mm->vma_gen;
     mm->identity = new_identity();
     mm->mmap_base = default_mmap_base();
     atomic_store_explicit(&live_vma_count, 0, memory_order_relaxed);
@@ -272,6 +283,8 @@ void lkd_mm_reset_for_exec(lkd_mm *mm)
     mm->mmap_base = default_mmap_base();
     vt_views_clear(&mm->vt);
     mm_watch_clear_all();
+    mm_wlock_same(mm);
+    mm_wunlock_same(mm);
     mm_unlock(mm);
     mm_inval_flush(&iv);
 }
@@ -884,9 +897,11 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
             if ((err = mm_split(mm, cur)) || (err = mm_split(mm, pe))) break;
             v = vt_find(&mm->vt, cur);
             if ((v->prot | prot) & LX_PROT_EXEC) mm_inval_add(iv, cur, pe);
+            mm_wlock_same(mm);
             vt_account(&mm->vt, v, -1);
             v->prot = prot;
             vt_account(&mm->vt, v, 1);
+            mm_wunlock_same(mm);
         }
         cur = pe;
     }
@@ -1015,19 +1030,81 @@ uint64_t mm_get_unmapped(lkd_mm *mm, uint64_t hint, uint64_t len, uint64_t pgoff
 
 /* ---- Validation hook --------------------------------------------------------------------------- */
 
+struct mm_vma_cache_slot {
+    const lkd_mm *mm;
+    uint64_t mm_id;
+    uint64_t gen;
+    uint64_t start, end;
+    uint32_t prot;
+};
+struct mm_vma_cache {
+    struct mm_vma_cache_slot s[2];
+    uint8_t next; /* 2-way LRU victim: 0 or 1 */
+};
+static _Thread_local struct mm_vma_cache tls_vma_cache;
+
+static void vma_cache_put(const lkd_mm *mm, uint64_t mm_id, uint64_t gen,
+                          uint64_t start, uint64_t end, uint32_t prot)
+{
+    struct mm_vma_cache *c = &tls_vma_cache;
+    for (int i = 0; i < 2; i++) {
+        struct mm_vma_cache_slot *sl = &c->s[i];
+        if (sl->mm == mm && sl->mm_id == mm_id && sl->gen == gen &&
+            sl->start == start && sl->end == end) {
+            sl->prot = prot;
+            c->next = (uint8_t)(i ^ 1);
+            return;
+        }
+    }
+    struct mm_vma_cache_slot *dst = &c->s[c->next];
+    dst->mm = mm;
+    dst->mm_id = mm_id;
+    dst->gen = gen;
+    dst->start = start;
+    dst->end = end;
+    dst->prot = prot;
+    c->next ^= 1;
+}
+
 int mm_check_range_mm(lkd_mm *mm, uint64_t gva, uint64_t len, int need_write, int force)
 {
     if (len == 0) return 0;
     uint64_t end = gva + len;
     if (end < gva) return -LX_EFAULT;
+    if (!force) {
+        uint64_t gen = atomic_load_explicit(&mm->vma_gen, memory_order_acquire);
+        if ((gen & 1) == 0) {
+            uint64_t mm_id = mm->identity;
+            struct mm_vma_cache *c = &tls_vma_cache;
+            for (int i = 0; i < 2; i++) {
+                const struct mm_vma_cache_slot *sl = &c->s[i];
+                if (sl->mm == mm && sl->mm_id == mm_id && sl->gen == gen &&
+                    gva >= sl->start && end <= sl->end &&
+                    (need_write ? (sl->prot & LX_PROT_WRITE) : (sl->prot != 0))) {
+                    c->next = (uint8_t)(i ^ 1);
+                    return 0;
+                }
+            }
+        }
+    }
     int r = 0;
     mrw_rdlock(&mm->vlock);
+    uint64_t gen_locked = atomic_load_explicit(&mm->vma_gen, memory_order_relaxed);
+    uint64_t cs = 0, ce = 0;
+    uint32_t cp = 0;
+    int cacheable = 0;
     uint64_t cur = gva;
     while (cur < end) {
         mm_vma *v = vt_find(&mm->vt, cur);
         if (!v) { r = -LX_EFAULT; break; }
         if (!force) {
             if (need_write ? !(v->prot & LX_PROT_WRITE) : !v->prot) { r = -LX_EFAULT; break; }
+            if (cur == gva && v->end >= end) {
+                cs = v->start;
+                ce = v->end;
+                cp = v->prot;
+                cacheable = 1;
+            }
         } else if (need_write && (v->vflags & VF_SHARED) && !(v->vflags & VF_MAYWRITE)) {
             r = -LX_EFAULT; /* FOLL_FORCE cannot write a read-only shared mapping */
             break;
@@ -1035,6 +1112,8 @@ int mm_check_range_mm(lkd_mm *mm, uint64_t gva, uint64_t len, int need_write, in
         cur = v->end;
     }
     mrw_rdunlock(&mm->vlock);
+    if (r == 0 && cacheable && (gen_locked & 1) == 0)
+        vma_cache_put(mm, mm->identity, gen_locked, cs, ce, cp);
     return r;
 }
 
@@ -1590,6 +1669,8 @@ void lkd_mm_fork_child(lkd_task *t)
         v = n;
     }
     mm_merge_around(mm, mm_win.g_lo, mm_win.g_hi);
+    mm->vt.vma_gen = &mm->vma_gen;
+    atomic_fetch_add_explicit(&mm->vma_gen, 2, memory_order_release);
     mm_publish_vma_count(mm);
     /* the child inherits no translations: no watch, every page gets its VMA protection back */
     mm_watch_clear_all();

@@ -100,6 +100,11 @@ static void refresh(mm_vma *n, uint64_t key)
     upd(n);
 }
 
+static inline void vt_bump_gen(vtree *t)
+{
+    if (t->vma_gen) atomic_fetch_add_explicit(t->vma_gen, 2, memory_order_release);
+}
+
 void vt_init(vtree *t, uint64_t lo) { *t = (vtree){ .lo = lo }; }
 
 /* ---- Views of shared objects (struct vt_view) ------------------------------------------------- */
@@ -251,6 +256,7 @@ void vt_insert(vtree *t, mm_vma *v)
         succ->prev_end = v->end;
         refresh(t->root, succ->start);
     }
+    vt_bump_gen(t);
 }
 
 void vt_remove(vtree *t, mm_vma *v)
@@ -265,6 +271,7 @@ void vt_remove(vtree *t, mm_vma *v)
         succ->prev_end = pe;
         refresh(t->root, succ->start);
     }
+    vt_bump_gen(t);
 }
 
 void vt_set_start(vtree *t, mm_vma *v, uint64_t s)
@@ -273,6 +280,7 @@ void vt_set_start(vtree *t, mm_vma *v, uint64_t s)
     v->start = s;
     vt_account(t, v, 1);
     refresh(t->root, s);
+    vt_bump_gen(t);
 }
 
 void vt_set_end(vtree *t, mm_vma *v, uint64_t e)
@@ -285,6 +293,7 @@ void vt_set_end(vtree *t, mm_vma *v, uint64_t e)
         succ->prev_end = e;
         refresh(t->root, succ->start);
     }
+    vt_bump_gen(t);
 }
 
 /* ---- Gap search -------------------------------------------------------------------------------- */
