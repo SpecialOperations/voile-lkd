@@ -223,9 +223,10 @@ void Kick(lkd_task* t) {
 // run-with-timeout.sh or by the first process of the family) and ends itself as soon as that process is gone. Guest
 // processes are host fork()s; without this, a run whose wrapper was killed leaves its processes running (2026-10-02: 332
 // leaked fexdarwin-run processes exhausted the kernel VM map entry zone and panicked the Mac).
-// Number of VM regions of this process, counted up to Limit (each region is at least one kernel VM map entry; the
-// kernel zone of map entries is global and its exhaustion panics the machine).
-uint64_t CountOwnRegions(uint64_t Limit) {
+extern "C" uint64_t lkd_mm_vma_count(void);
+
+// Diagnostic host VM region walk (only used when FEXDARWIN_REGION_LOG=1).
+uint64_t CountHostRegions(uint64_t Limit) {
   mach_vm_address_t Addr = 0;
   uint64_t N = 0;
   while (N < Limit) {
@@ -238,9 +239,15 @@ uint64_t CountOwnRegions(uint64_t Limit) {
       break;
     }
     ++N;
+    if (Size == 0 || Addr + Size < Addr) break;
     Addr += Size;
   }
   return N;
+}
+
+// O(1) LKD VMA count used on the normal watchdog cadence to avoid walking Mach VM maps every 2s.
+uint64_t CountOwnRegions() {
+  return lkd_mm_vma_count();
 }
 
 // ---- thread dump (diagnostics) ----
@@ -373,18 +380,27 @@ void* SupervisorWatchThread(void*) {
   // A guest process normally has a few hundred regions (measured: dash about 400, Wine processes about 400, wineserver
   // about 460). 200000 is far above that and far below what panicked the Mac (177 million entries in total).
   constexpr uint64_t MaxRegions = 200000;
+  const char* LogEnv = getenv("FEXDARWIN_REGION_LOG");
+  const bool LogRegions = LogEnv && *LogEnv && *LogEnv != '0';
   for (unsigned Tick = 0;; ++Tick) {
-    usleep(getenv("FEXDARWIN_REGION_LOG") ? 50 * 1000 : 500 * 1000);
+    usleep(LogRegions ? 50 * 1000 : 500 * 1000);
     MaybeDumpThreads();
-    static const bool LogRegions = getenv("FEXDARWIN_REGION_LOG") != nullptr;
-    if (LogRegions || (Tick & 3) == 0) {
-      const uint64_t N = CountOwnRegions(MaxRegions + 1);
-      if (LogRegions) {
-        char B[96];
-        int L = snprintf(B, sizeof B, "[fexdarwin] pid %d: %llu VM regions\n", static_cast<int>(getpid()), (unsigned long long)N);
-        ssize_t R = write(2, B, L);
-        (void)R;
+    if (LogRegions) {
+      const uint64_t Vmas = CountOwnRegions();
+      const uint64_t N = CountHostRegions(MaxRegions + 1);
+      char B[128];
+      int L = snprintf(B, sizeof B, "[fexdarwin] pid %d: %llu VM regions (%llu LKD VMAs)\n", static_cast<int>(getpid()),
+                       (unsigned long long)N, (unsigned long long)Vmas);
+      ssize_t R = write(2, B, L);
+      (void)R;
+      if (N > MaxRegions) {
+        static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: ending it to protect the kernel\n";
+        ssize_t W = write(2, Msg, sizeof Msg - 1);
+        (void)W;
+        _exit(134);
       }
+    } else if ((Tick & 3) == 0) {
+      const uint64_t N = CountOwnRegions();
       if (N > MaxRegions) {
         static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: ending it to protect the kernel\n";
         ssize_t R = write(2, Msg, sizeof Msg - 1);

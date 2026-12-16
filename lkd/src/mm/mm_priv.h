@@ -287,6 +287,7 @@ void mm_guard_gen_bump_all(lkd_mm *mm);
 void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e);   /* mm_wlock for a change confined to [s, e) */
 void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e);
 _Atomic uint64_t *mm_guard_gen_of(lkd_mm *mm, uint64_t hp);
+uint64_t lkd_mm_vma_count(void); /* O(1) live VMA count for the host watchdog */
 void mm_lock(lkd_mm *mm);        /* mmap_lock */
 void mm_unlock(lkd_mm *mm);
 lkd_mm *mm_of(lkd_task *t);

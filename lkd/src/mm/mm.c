@@ -11,6 +11,17 @@
 #include "lkd_fs.h"
 
 static _Atomic uint64_t id_counter;
+static _Atomic uint64_t live_vma_count;
+
+static inline void mm_publish_vma_count(const lkd_mm *mm)
+{
+    atomic_store_explicit(&live_vma_count, (uint64_t)mm->vt.n, memory_order_relaxed);
+}
+
+uint64_t lkd_mm_vma_count(void)
+{
+    return atomic_load_explicit(&live_vma_count, memory_order_relaxed);
+}
 static uint64_t new_identity(void) { return ((uint64_t)getpid() << 24) | (atomic_fetch_add(&id_counter, 1) + 1); }
 
 void mm_lock(lkd_mm *mm) { pthread_mutex_lock(&mm->lock); }
@@ -38,6 +49,7 @@ void mm_wlock(lkd_mm *mm)
 void mm_wunlock(lkd_mm *mm)
 {
     mm_guard_gen_bump_all(mm);
+    mm_publish_vma_count(mm);
     mrw_wrunlock(&mm->vlock);
 }
 /* The same for a change confined to [s, e): only the generations of its host pages move, so the load stubs of other
@@ -50,10 +62,15 @@ void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
 void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
 {
     mm_guard_gen_bump(mm, s, e);
+    mm_publish_vma_count(mm);
     mrw_wrunlock(&mm->vlock);
 }
 void mm_wlock_same(lkd_mm *mm) { mrw_wrlock(&mm->vlock); }
-void mm_wunlock_same(lkd_mm *mm) { mrw_wrunlock(&mm->vlock); }
+void mm_wunlock_same(lkd_mm *mm)
+{
+    mm_publish_vma_count(mm);
+    mrw_wrunlock(&mm->vlock);
+}
 lkd_mm *mm_of(lkd_task *t) { return t ? t->mm : NULL; }
 
 int mm_capable(lkd_task *t, int cap)
@@ -169,6 +186,7 @@ lkd_mm *lkd_mm_create(void)
     vt_init(&mm->vt, mm_win.g_lo);
     mm->identity = new_identity();
     mm->mmap_base = default_mmap_base();
+    atomic_store_explicit(&live_vma_count, 0, memory_order_relaxed);
     mm_win.owner = mm;
     if (!mm_win.identity) mm_remote_start();
     return mm;
@@ -188,6 +206,7 @@ static void mm_destroy(lkd_mm *mm)
     mm_unlock(mm);
     mm_inval_flush(&iv);
     if (mm_win.owner == mm) {
+        atomic_store_explicit(&live_vma_count, 0, memory_order_relaxed);
         mm_remote_stop();
         mm_win.owner = NULL;
     }
@@ -1571,6 +1590,7 @@ void lkd_mm_fork_child(lkd_task *t)
         v = n;
     }
     mm_merge_around(mm, mm_win.g_lo, mm_win.g_hi);
+    mm_publish_vma_count(mm);
     /* the child inherits no translations: no watch, every page gets its VMA protection back */
     mm_watch_clear_all();
     for (mm_vma *v = vt_first(&mm->vt); v; v = vt_next(&mm->vt, v)) mm_host_refresh(mm, v->start, v->end);

@@ -387,6 +387,29 @@ LT_TEST(find_nowait)
     down();
 }
 
+
+LT_TEST(vma_count_tracks_live_mm)
+{
+    up();
+    LT_EQ(lkd_mm_vma_count(), 0);
+    LT_EQ(lkd_mm_vma_count(), nvma());
+    int64_t a = MMAP(0, 0x3000, RW, PA, -1, 0);
+    LT_CHECK(a > 0);
+    LT_EQ(nvma(), 1);
+    LT_EQ(lkd_mm_vma_count(), 1);
+    LT_EQ(MPROTECT(a + 0x1000, 0x1000, LX_PROT_READ), 0);
+    LT_EQ(nvma(), 3);
+    LT_EQ(lkd_mm_vma_count(), 3);
+    LT_EQ(MPROTECT(a + 0x1000, 0x1000, RW), 0);
+    LT_EQ(nvma(), 1);
+    LT_EQ(lkd_mm_vma_count(), 1);
+    LT_EQ(MUNMAP(a, 0x3000), 0);
+    LT_EQ(nvma(), 0);
+    LT_EQ(lkd_mm_vma_count(), 0);
+    down();
+    LT_EQ(lkd_mm_vma_count(), 0);
+}
+
 int main(void)
 {
     LT_RUN(anon_private_basic);
@@ -403,5 +426,6 @@ int main(void)
     LT_RUN(check_range_rules);
     LT_RUN(one_address_space_per_process);
     LT_RUN(find_nowait);
+    LT_RUN(vma_count_tracks_live_mm);
     return lt_finish();
 }
