@@ -135,9 +135,9 @@ struct lkd_task {
 
     /* Seccomp-BPF filter chain (kernel/seccomp.c). Inherited by clone/fork, kept across execve. */
     struct {
-        int mode;
-        uint32_t filter_count;
-        struct lkd_seccomp_filter *filter;
+        _Atomic int mode;
+        _Atomic uint32_t filter_count;
+        _Atomic(struct lkd_seccomp_filter *) filter;
     } seccomp;
 
     /* Blocking support (core, src/core/block.c). */
@@ -269,6 +269,7 @@ uint32_t lkd_pid_peek(void);
  * SIGCHLD to the parent through the sig module. sig calls it for fatal signals. Both run on the
  * exiting thread. */
 int64_t lkd_task_do_exit(lkd_task *t, int exit_code);
+int64_t lkd_task_do_exit_status(lkd_task *t, int wait_status);
 int64_t lkd_task_do_exit_group(lkd_task *t, int wait_status);
 
 /* One wait notification, produced by the task module for zombies and by the ptrace module for stops. */

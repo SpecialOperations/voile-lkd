@@ -222,14 +222,20 @@ static lkd_task *task_alloc_pid(lkd_task *parent, uint64_t clone_flags, int32_t 
         t->nice = parent->nice;
         t->sched_policy = parent->sched_policy;
         t->sched_priority = parent->sched_priority;
-        lkd_seccomp_copy(t, parent);
         /* copy_process: the alternate signal stack is dropped for CLONE_VM without CLONE_VFORK. */
         if ((clone_flags & (LX_CLONE_VM | LX_CLONE_VFORK)) != LX_CLONE_VM) t->altstack = parent->altstack;
         else { t->altstack.ss_sp = 0; t->altstack.ss_size = 0; t->altstack.ss_flags = 2; /* SS_DISABLE */ }
     } else {
         t->altstack.ss_flags = 2; /* SS_DISABLE */
     }
+    if (parent && t->proc != parent->proc) {
+        pthread_mutex_lock(&parent->proc->lock);
+        lkd_seccomp_copy(t, parent);
+        pthread_mutex_unlock(&parent->proc->lock);
+    }
     pthread_mutex_lock(&t->proc->lock);
+    if (parent && t->proc == parent->proc)
+        lkd_seccomp_copy(t, parent);
     t->next_in_proc = t->proc->threads;
     t->proc->threads = t;
     t->proc->nthreads++;
@@ -711,12 +717,17 @@ void task_exit_work(lkd_task *t)
     thread_forget_children(t);
 }
 
+int64_t lkd_task_do_exit_status(lkd_task *t, int wait_status)
+{
+    t->exit_code = wait_status;
+    task_exit_work(t);
+    return LKD_RET_EXIT_THREAD;
+}
+
 int64_t lkd_task_do_exit(lkd_task *t, int exit_code)
 {
     /* kernel/exit.c SYSCALL_DEFINE1(exit): do_exit((error_code & 0xff) << 8). */
-    t->exit_code = (exit_code & 0xff) << 8;
-    task_exit_work(t);
-    return LKD_RET_EXIT_THREAD;
+    return lkd_task_do_exit_status(t, (exit_code & 0xff) << 8);
 }
 
 int64_t lkd_task_do_exit_group(lkd_task *t, int wait_status)

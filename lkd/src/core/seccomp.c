@@ -84,19 +84,21 @@ static void filter_put(struct lkd_seccomp_filter *f)
 void lkd_seccomp_copy(lkd_task *dst, const lkd_task *src)
 {
     if (!dst || !src) return;
-    dst->seccomp.mode = src->seccomp.mode;
-    dst->seccomp.filter_count = src->seccomp.filter_count;
-    dst->seccomp.filter = src->seccomp.filter;
-    filter_get(dst->seccomp.filter);
+    struct lkd_seccomp_filter *f = atomic_load_explicit(&((lkd_task *)src)->seccomp.filter, memory_order_acquire);
+    uint32_t cnt = atomic_load_explicit(&((lkd_task *)src)->seccomp.filter_count, memory_order_acquire);
+    int mode = atomic_load_explicit(&((lkd_task *)src)->seccomp.mode, memory_order_acquire);
+    filter_get(f);
+    atomic_store_explicit(&dst->seccomp.filter, f, memory_order_release);
+    atomic_store_explicit(&dst->seccomp.filter_count, cnt, memory_order_release);
+    atomic_store_explicit(&dst->seccomp.mode, mode, memory_order_release);
 }
 
 void lkd_seccomp_release(lkd_task *t)
 {
     if (!t) return;
-    struct lkd_seccomp_filter *f = t->seccomp.filter;
-    t->seccomp.filter = NULL;
-    t->seccomp.filter_count = 0;
-    t->seccomp.mode = LX_SECCOMP_MODE_DISABLED;
+    struct lkd_seccomp_filter *f = atomic_exchange_explicit(&t->seccomp.filter, NULL, memory_order_acq_rel);
+    atomic_store_explicit(&t->seccomp.filter_count, 0, memory_order_release);
+    atomic_store_explicit(&t->seccomp.mode, LX_SECCOMP_MODE_DISABLED, memory_order_release);
     filter_put(f);
 }
 
@@ -109,6 +111,7 @@ static int validate_insn(const struct lx_sock_filter *insns, uint16_t len, uint1
     switch (cls) {
     case BPF_LD:
     case BPF_LDX:
+        if ((code & 0xff00u) != 0) return -LX_EINVAL;
         if (BPF_MODE(code) == BPF_ABS) {
             if (cls != BPF_LD || BPF_SIZE(code) != BPF_W) return -LX_EINVAL;
             if (f->k >= sizeof(struct lx_seccomp_data) || (f->k & 3u) != 0) return -LX_EINVAL;
@@ -257,7 +260,7 @@ static uint32_t run_bpf(const struct lkd_seccomp_filter *flt, const struct lx_se
             case BPF_XOR: A ^= rhs; break;
             case BPF_LSH: A <<= (rhs & 31u); break;
             case BPF_RSH: A >>= (rhs & 31u); break;
-            case BPF_NEG: A = (uint32_t)(-(int32_t)A); break;
+            case BPF_NEG: A = 0u - A; break;
             default: return LX_SECCOMP_RET_KILL_THREAD;
             }
             pc++;
@@ -306,10 +309,21 @@ static int is_ancestor_or_same(const struct lkd_seccomp_filter *anc, const struc
 
 static int64_t set_mode_strict(lkd_task *t)
 {
-    if (t->seccomp.mode == LX_SECCOMP_MODE_FILTER) return -LX_EINVAL;
-    t->seccomp.mode = LX_SECCOMP_MODE_STRICT;
+    struct lkd_proc *p = t->proc;
+    pthread_mutex_lock(&p->lock);
+    if (atomic_load_explicit(&t->seccomp.mode, memory_order_relaxed) == LX_SECCOMP_MODE_FILTER) {
+        pthread_mutex_unlock(&p->lock);
+        return -LX_EINVAL;
+    }
+    atomic_store_explicit(&t->seccomp.mode, LX_SECCOMP_MODE_STRICT, memory_order_release);
+    pthread_mutex_unlock(&p->lock);
     lkd_registry_publish(t);
     return 0;
+}
+
+static int has_seccomp_priv(const struct lkd_proc *p)
+{
+    return p->no_new_privs || (p->cred.cap_eff & (1ull << LX_CAP_SYS_ADMIN)) != 0;
 }
 
 static int64_t set_mode_filter(lkd_task *t, uint32_t flags, uint64_t uprog)
@@ -321,19 +335,22 @@ static int64_t set_mode_filter(lkd_task *t, uint32_t flags, uint64_t uprog)
     if ((flags & LX_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) && !(flags & LX_SECCOMP_FILTER_FLAG_TSYNC))
         return -LX_EINVAL;
 
-    if (!t->proc->no_new_privs && t->proc->cred.euid != 0)
+    struct lkd_proc *p = t->proc;
+    pthread_mutex_lock(&p->lock);
+    if (!has_seccomp_priv(p)) {
+        pthread_mutex_unlock(&p->lock);
         return -LX_EACCES;
-    if (t->seccomp.mode == LX_SECCOMP_MODE_STRICT)
+    }
+    if (atomic_load_explicit(&t->seccomp.mode, memory_order_relaxed) == LX_SECCOMP_MODE_STRICT) {
+        pthread_mutex_unlock(&p->lock);
         return -LX_EINVAL;
+    }
+    pthread_mutex_unlock(&p->lock);
 
     struct lx_sock_fprog prog;
     if (!uprog || lkd_user_read(uprog, &prog, sizeof prog) < 0) return -LX_EFAULT;
     if (prog.len == 0 || prog.len > BPF_MAXINSNS) return -LX_EINVAL;
     if (!prog.filter) return -LX_EFAULT;
-
-    uint32_t prev_total = t->seccomp.filter ? t->seccomp.filter->total_insns : 0;
-    uint32_t new_total = prev_total + (uint32_t)prog.len + 4u;
-    if (new_total > SECCOMP_MAX_INSNS_PER_PATH) return -LX_ENOMEM;
 
     size_t insn_bytes = (size_t)prog.len * sizeof(struct lx_sock_filter);
     struct lkd_seccomp_filter *flt = malloc(sizeof(*flt) + insn_bytes);
@@ -349,46 +366,67 @@ static int64_t set_mode_filter(lkd_task *t, uint32_t flags, uint64_t uprog)
         return ve;
     }
 
+    pthread_mutex_lock(&p->lock);
+    if (!has_seccomp_priv(p)) {
+        pthread_mutex_unlock(&p->lock);
+        free(flt);
+        return -LX_EACCES;
+    }
+    if (atomic_load_explicit(&t->seccomp.mode, memory_order_relaxed) == LX_SECCOMP_MODE_STRICT) {
+        pthread_mutex_unlock(&p->lock);
+        free(flt);
+        return -LX_EINVAL;
+    }
+
+    struct lkd_seccomp_filter *cur = atomic_load_explicit(&t->seccomp.filter, memory_order_relaxed);
+    uint32_t prev_total = cur ? cur->total_insns : 0;
+    uint32_t new_total = prev_total + (uint32_t)prog.len + 4u;
+    if (new_total > SECCOMP_MAX_INSNS_PER_PATH) {
+        pthread_mutex_unlock(&p->lock);
+        free(flt);
+        return -LX_ENOMEM;
+    }
+
     atomic_init(&flt->refcnt, 1);
-    flt->prev = t->seccomp.filter;
+    flt->prev = cur;
     flt->total_insns = new_total;
     flt->len = prog.len;
     flt->flags = (uint16_t)flags;
 
-    /* TSYNC checks sibling compatibility before mutating anything. */
     if (flags & LX_SECCOMP_FILTER_FLAG_TSYNC) {
-        struct lkd_proc *p = t->proc;
-        pthread_mutex_lock(&p->lock);
         for (lkd_task *x = p->threads; x; x = x->next_in_proc) {
             if (x == t) continue;
-            if (x->seccomp.mode == LX_SECCOMP_MODE_STRICT ||
-                (x->seccomp.mode == LX_SECCOMP_MODE_FILTER &&
-                 !is_ancestor_or_same(x->seccomp.filter, flt->prev))) {
+            int xm = atomic_load_explicit(&x->seccomp.mode, memory_order_relaxed);
+            struct lkd_seccomp_filter *xf = atomic_load_explicit(&x->seccomp.filter, memory_order_relaxed);
+            if (xm == LX_SECCOMP_MODE_STRICT ||
+                (xm == LX_SECCOMP_MODE_FILTER && !is_ancestor_or_same(xf, cur))) {
                 int32_t fail_tid = x->tid;
                 pthread_mutex_unlock(&p->lock);
                 free(flt);
                 return (flags & LX_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) ? -LX_ESRCH : fail_tid;
             }
         }
-        t->seccomp.filter = flt;
-        t->seccomp.filter_count++;
-        t->seccomp.mode = LX_SECCOMP_MODE_FILTER;
+        uint32_t new_cnt = atomic_load_explicit(&t->seccomp.filter_count, memory_order_relaxed) + 1u;
+        atomic_store_explicit(&t->seccomp.filter, flt, memory_order_release);
+        atomic_store_explicit(&t->seccomp.filter_count, new_cnt, memory_order_release);
+        atomic_store_explicit(&t->seccomp.mode, LX_SECCOMP_MODE_FILTER, memory_order_release);
         for (lkd_task *x = p->threads; x; x = x->next_in_proc) {
             if (x == t) continue;
-            struct lkd_seccomp_filter *old = x->seccomp.filter;
+            struct lkd_seccomp_filter *old = atomic_load_explicit(&x->seccomp.filter, memory_order_relaxed);
             filter_get(flt);
-            x->seccomp.filter = flt;
-            x->seccomp.filter_count = t->seccomp.filter_count;
-            x->seccomp.mode = LX_SECCOMP_MODE_FILTER;
+            atomic_store_explicit(&x->seccomp.filter, flt, memory_order_release);
+            atomic_store_explicit(&x->seccomp.filter_count, new_cnt, memory_order_release);
+            atomic_store_explicit(&x->seccomp.mode, LX_SECCOMP_MODE_FILTER, memory_order_release);
             filter_put(old);
         }
-        pthread_mutex_unlock(&p->lock);
     } else {
+        uint32_t new_cnt = atomic_load_explicit(&t->seccomp.filter_count, memory_order_relaxed) + 1u;
         /* Keep flt->prev ref transferred directly into the chain. */
-        t->seccomp.filter = flt;
-        t->seccomp.filter_count++;
-        t->seccomp.mode = LX_SECCOMP_MODE_FILTER;
+        atomic_store_explicit(&t->seccomp.filter, flt, memory_order_release);
+        atomic_store_explicit(&t->seccomp.filter_count, new_cnt, memory_order_release);
+        atomic_store_explicit(&t->seccomp.mode, LX_SECCOMP_MODE_FILTER, memory_order_release);
     }
+    pthread_mutex_unlock(&p->lock);
     return 0;
 }
 
@@ -401,7 +439,6 @@ static int64_t get_action_avail(uint64_t uaction)
     case LX_SECCOMP_RET_KILL_THREAD:
     case LX_SECCOMP_RET_TRAP:
     case LX_SECCOMP_RET_ERRNO:
-    case LX_SECCOMP_RET_TRACE:
     case LX_SECCOMP_RET_LOG:
     case LX_SECCOMP_RET_ALLOW:
         return 0;
@@ -438,7 +475,7 @@ LKD_SYSCALL(seccomp)
 
 int64_t lkd_seccomp_prctl_get(lkd_task *t)
 {
-    return t ? t->seccomp.mode : 0;
+    return t ? atomic_load_explicit(&t->seccomp.mode, memory_order_acquire) : 0;
 }
 
 int64_t lkd_seccomp_prctl_set(lkd_task *t, uint64_t mode, uint64_t uargs)
@@ -462,10 +499,12 @@ static uint64_t current_ip(lkd_task *t)
 
 int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_disp *disp_out)
 {
-    if (!t || t->seccomp.mode == LX_SECCOMP_MODE_DISABLED)
+    if (!t) return 0;
+    int mode = atomic_load_explicit(&t->seccomp.mode, memory_order_acquire);
+    if (mode == LX_SECCOMP_MODE_DISABLED)
         return 0;
 
-    if (t->seccomp.mode == LX_SECCOMP_MODE_STRICT) {
+    if (mode == LX_SECCOMP_MODE_STRICT) {
         switch (in->nr) {
         case LKD_NR_read:
         case LKD_NR_write:
@@ -474,13 +513,14 @@ int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_d
             return 0;
         default:
             lkd_sig_force_exit(t, LX_SIGKILL);
-            *rax_out = 0;
-            *disp_out = LKD_EXIT_GROUP;
+            *rax_out = (int64_t)in->nr;
+            *disp_out = LKD_RETURN;
             return 1;
         }
     }
 
-    if (!t->seccomp.filter)
+    const struct lkd_seccomp_filter *head = atomic_load_explicit(&t->seccomp.filter, memory_order_acquire);
+    if (!head)
         return 0;
 
     uint64_t rip = current_ip(t);
@@ -492,7 +532,7 @@ int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_d
         sd.args[i] = in->a[i];
 
     uint32_t ret = LX_SECCOMP_RET_ALLOW;
-    for (const struct lkd_seccomp_filter *f = t->seccomp.filter; f; f = f->prev) {
+    for (const struct lkd_seccomp_filter *f = head; f; f = f->prev) {
         uint32_t cur = run_bpf(f, &sd);
         if ((int32_t)(cur & LX_SECCOMP_RET_ACTION_FULL) < (int32_t)(ret & LX_SECCOMP_RET_ACTION_FULL))
             ret = cur;
@@ -505,6 +545,11 @@ int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_d
     case LX_SECCOMP_RET_ALLOW:
     case LX_SECCOMP_RET_LOG:
         return 0;
+
+    case LX_SECCOMP_RET_TRACE:
+        *rax_out = -LX_ENOSYS;
+        *disp_out = LKD_RETURN;
+        return 1;
 
     case LX_SECCOMP_RET_ERRNO: {
         int err = (int)(data < 4096u ? data : 4095u);
@@ -521,13 +566,13 @@ int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_d
 
     case LX_SECCOMP_RET_KILL_PROCESS:
         lkd_sig_seccomp_kill(t, rip, (int)in->nr, 1);
-        *rax_out = 0;
-        *disp_out = LKD_EXIT_GROUP;
+        *rax_out = (int64_t)in->nr;
+        *disp_out = LKD_RETURN;
         return 1;
 
     case LX_SECCOMP_RET_KILL_THREAD:
     default:
-        lkd_sig_seccomp_kill(t, rip, (int)in->nr, 0);
+        (void)lkd_task_do_exit_status(t, LX_SIGSYS);
         *rax_out = 0;
         *disp_out = LKD_EXIT_THREAD;
         return 1;

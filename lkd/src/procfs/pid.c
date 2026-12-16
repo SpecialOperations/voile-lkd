@@ -142,8 +142,8 @@ static void snap_get(lkd_task *tk, struct snap *s)
     memcpy(s->rl, p->rlimits, sizeof s->rl);
     s->personality = p->personality;
     s->no_new_privs = p->no_new_privs;
-    s->seccomp_mode = tk->seccomp.mode;
-    s->seccomp_filters = tk->seccomp.filter_count;
+    s->seccomp_mode = atomic_load_explicit(&tk->seccomp.mode, memory_order_acquire);
+    s->seccomp_filters = atomic_load_explicit(&tk->seccomp.filter_count, memory_order_acquire);
     s->dumpable = p->dumpable;
     s->pid = p->pid; s->ppid = p->ppid; s->pgid = p->pgid; s->sid = p->sid;
     s->nthreads = p->nthreads;

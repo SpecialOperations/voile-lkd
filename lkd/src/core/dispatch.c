@@ -133,11 +133,6 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
             return LKD_RETURN;
         }
     }
-    if (__builtin_expect(t->seccomp.mode != 0, 0)) {
-        lkd_disp sc_disp = LKD_RETURN;
-        if (lkd_seccomp_check(t, in, rax, &sc_disp))
-            return sc_disp;
-    }
     lkd_sysreq rq = *in;
     uint64_t orig_nr = in->nr;
     lkd_disp disp = LKD_RETURN;
@@ -154,6 +149,19 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
         if (e < 0) { atomic_store(&t->cur_nr, -1); *rax = -LX_EINTR; return LKD_RETURN; }
         if (e > 0) { skipped = 1; ret = skip_ret; }
         else { atomic_store(&t->cur_nr, (int64_t)rq.nr); memcpy(t->cur_args, rq.a, sizeof t->cur_args); }
+    }
+    if (!skipped && __builtin_expect(atomic_load_explicit(&t->seccomp.mode, memory_order_acquire) != 0, 0)) {
+        lkd_disp sc_disp = LKD_RETURN;
+        if (lkd_seccomp_check(t, &rq, &ret, &sc_disp)) {
+            disp = sc_disp;
+            traced = (atomic_load(&t->ptrace.flags) & LKD_PT_SYSCALL_TRACE) != 0;
+            if (disp == LKD_RETURN && traced) lkd_ptrace_syscall_exit(t, &ret);
+            if (lkd_trace_level()) lkd_trace_exit(t, &rq, ret);
+            atomic_store(&t->cur_nr, -1);
+            lkd_mm_guard_close_all();
+            *rax = ret;
+            return disp;
+        }
     }
     if (lkd_trace_level() >= 2) lkd_trace_entry(t, &rq);
 

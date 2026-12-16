@@ -510,18 +510,16 @@ void lkd_sig_seccomp_kill(lkd_task *t, uint64_t call_addr, int nr, int kill_proc
     info.u.sys.syscall = nr;
     info.u.sys.arch = LX_AUDIT_ARCH_X86_64;
     struct lkd_sigproc *sp = sig_proc(t->proc);
-    struct lkd_sighand *h = sig_hand(t);
     struct sig_wakeset ws = { 0 };
     sig_lock(sp);
-    pthread_mutex_lock(&h->lock);
-    h->act[LX_SIGSYS - 1].handler = LX_SIG_DFL;
-    sig_hand_update_masks(h);
-    pthread_mutex_unlock(&h->lock);
-    sig_force_locked(t, sp, LX_SIGSYS, &info, &ws);
     if (kill_process) {
-        sp->group_exit = 1;
-        sp->group_exit_status = LX_SIGSYS;
+        struct lkd_sighand *h = sig_hand(t);
+        pthread_mutex_lock(&h->lock);
+        h->act[LX_SIGSYS - 1].handler = LX_SIG_DFL;
+        sig_hand_update_masks(h);
+        pthread_mutex_unlock(&h->lock);
     }
+    sig_force_locked(t, sp, LX_SIGSYS, &info, &ws);
     sig_unlock(sp);
     sig_wakeset_run(&ws);
 }
