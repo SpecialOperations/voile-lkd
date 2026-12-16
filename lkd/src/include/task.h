@@ -12,6 +12,7 @@
 
 #include "lkd_internal.h"
 #include "ptrace.h"
+#include "seccomp.h"
 
 #define LKD_TASK_MAGIC 0x4c4b4454u /* 'LKDT' */
 #define LKD_COMM_LEN 16
@@ -131,6 +132,13 @@ struct lkd_task {
      * lkd_syscall raises SIGSYS instead. Not inherited by clone or fork, cleared by exec. */
     int sud_on;
     uint64_t sud_offset, sud_len, sud_selector;
+
+    /* Seccomp-BPF filter chain (kernel/seccomp.c). Inherited by clone/fork, kept across execve. */
+    struct {
+        int mode;
+        uint32_t filter_count;
+        struct lkd_seccomp_filter *filter;
+    } seccomp;
 
     /* Blocking support (core, src/core/block.c). */
     int wake_rd, wake_wr;          /* wake pipe; created by lkd_task_alloc, nonblocking, CLOEXEC */

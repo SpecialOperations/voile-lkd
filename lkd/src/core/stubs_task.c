@@ -90,6 +90,7 @@ LKD_WEAK lkd_task *lkd_task_alloc(lkd_task *parent, uint64_t clone_flags)
     if (parent) {
         atomic_store(&t->sigmask, atomic_load(&parent->sigmask));
         memcpy(t->comm, parent->comm, sizeof t->comm);
+        lkd_seccomp_copy(t, parent);
     }
     pthread_mutex_lock(&t->proc->lock);
     t->next_in_proc = t->proc->threads;
@@ -139,6 +140,7 @@ LKD_WEAK void lkd_task_put(lkd_task *t)
         pthread_mutex_destroy(&pr->lock);
         free(pr);
     }
+    lkd_seccomp_release(t);
     if (t->wake_rd >= 0) close(t->wake_rd);
     if (t->wake_wr >= 0) close(t->wake_wr);
     t->magic = 0;

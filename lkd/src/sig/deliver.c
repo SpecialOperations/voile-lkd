@@ -484,6 +484,48 @@ void lkd_sig_user_dispatch(lkd_task *t, uint64_t call_addr, int nr)
     sig_send_task_full(t, LX_SIGSYS, &info, 1, 1);
 }
 
+/* seccomp_send_sigsys (kernel/seccomp.c): SECCOMP_RET_TRAP forced thread-directed SIGSYS. */
+void lkd_sig_seccomp_trap(lkd_task *t, uint64_t call_addr, int nr, int si_errno)
+{
+    struct lx_siginfo info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = LX_SIGSYS;
+    info.si_code = LX_SYS_SECCOMP;
+    info.si_errno = si_errno;
+    info.u.sys.call_addr = call_addr;
+    info.u.sys.syscall = nr;
+    info.u.sys.arch = LX_AUDIT_ARCH_X86_64;
+    sig_send_task_full(t, LX_SIGSYS, &info, 1, 1);
+}
+
+/* SECCOMP_RET_KILL_PROCESS / KILL_THREAD: uncatchable SIGSYS termination. */
+void lkd_sig_seccomp_kill(lkd_task *t, uint64_t call_addr, int nr, int kill_process)
+{
+    if (!t) return;
+    struct lx_siginfo info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = LX_SIGSYS;
+    info.si_code = LX_SYS_SECCOMP;
+    info.u.sys.call_addr = call_addr;
+    info.u.sys.syscall = nr;
+    info.u.sys.arch = LX_AUDIT_ARCH_X86_64;
+    struct lkd_sigproc *sp = sig_proc(t->proc);
+    struct lkd_sighand *h = sig_hand(t);
+    struct sig_wakeset ws = { 0 };
+    sig_lock(sp);
+    pthread_mutex_lock(&h->lock);
+    h->act[LX_SIGSYS - 1].handler = LX_SIG_DFL;
+    sig_hand_update_masks(h);
+    pthread_mutex_unlock(&h->lock);
+    sig_force_locked(t, sp, LX_SIGSYS, &info, &ws);
+    if (kill_process) {
+        sp->group_exit = 1;
+        sp->group_exit_status = LX_SIGSYS;
+    }
+    sig_unlock(sp);
+    sig_wakeset_run(&ws);
+}
+
 /* force_exit_sig: signo kills the process whatever its action (SI_KERNEL). */
 void lkd_sig_force_exit(lkd_task *t, int signo)
 {

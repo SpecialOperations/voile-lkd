@@ -9,6 +9,7 @@
 #include "lkd_internal.h"
 #include "mm.h"
 #include "ptrace.h"
+#include "seccomp.h"
 #include "sig.h"
 #include "task.h"
 
@@ -131,6 +132,11 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
             *rax = (int64_t)in->nr;
             return LKD_RETURN;
         }
+    }
+    if (__builtin_expect(t->seccomp.mode != 0, 0)) {
+        lkd_disp sc_disp = LKD_RETURN;
+        if (lkd_seccomp_check(t, in, rax, &sc_disp))
+            return sc_disp;
     }
     lkd_sysreq rq = *in;
     uint64_t orig_nr = in->nr;

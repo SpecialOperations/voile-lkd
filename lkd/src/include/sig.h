@@ -96,6 +96,8 @@ int lkd_sig_status(lkd_task *t, struct lkd_sig_status *out);
  * AUDIT_ARCH_X86_64; and force_exit_sig for a selector it cannot read or that holds neither ALLOW nor
  * BLOCK. OWNER. */
 void lkd_sig_user_dispatch(lkd_task *t, uint64_t call_addr, int nr);
+void lkd_sig_seccomp_trap(lkd_task *t, uint64_t call_addr, int nr, int si_errno);
+void lkd_sig_seccomp_kill(lkd_task *t, uint64_t call_addr, int nr, int kill_process);
 void lkd_sig_force_exit(lkd_task *t, int signo);
 
 #endif /* LKD_SIG_H */

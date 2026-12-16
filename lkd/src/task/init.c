@@ -13,6 +13,7 @@ void task_clone_register(void);
 void task_wait_register(void);
 void task_exec_register(void);
 void task_wake_register(void);
+#include "seccomp.h"
 
 void lkd_task_init(void)
 {
@@ -24,4 +25,5 @@ void lkd_task_init(void)
     task_wait_register();
     task_exec_register();
     task_wake_register();
+    lkd_seccomp_register();
 }
