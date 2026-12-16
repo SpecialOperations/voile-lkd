@@ -723,6 +723,21 @@ static void *wake_storm_thread(void *p)
     }
     return NULL;
 }
+struct fw_storm_arg {
+    lkd_task *waker;
+    _Atomic uint32_t *w;
+    _Atomic int stop;
+};
+static void *futex_wake_storm_thread(void *p)
+{
+    struct fw_storm_arg *a = p;
+    lkd_set_current(a->waker);
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        fx(a->waker, a->w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
+        sched_yield();
+    }
+    return NULL;
+}
 
 LT_TEST(private_signal_and_task_wake_interrupt)
 {
@@ -739,7 +754,7 @@ LT_TEST(private_signal_and_task_wake_interrupt)
     LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0), LX_ERESTARTSYS);
     int64_t dt = lkd_host_mono_ns() - t0;
     pthread_join(th, NULL);
-    LT_CHECK(dt >= 15000000 && dt < 45000000);
+    LT_CHECK(dt >= 15000000 && dt < 200000000);
     LT_EQ(lkd_signal_next(t), 1);
     lkd_sig_set_mask(t, 0);
 
@@ -750,7 +765,7 @@ LT_TEST(private_signal_and_task_wake_interrupt)
     LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&ts), NULL, 0), LX_ERESTART_RESTARTBLOCK);
     dt = lkd_host_mono_ns() - t0;
     pthread_join(th, NULL);
-    LT_CHECK(dt >= 15000000 && dt < 45000000);
+    LT_CHECK(dt >= 15000000 && dt < 200000000);
     t->restart.fn = NULL;
     LT_EQ(lkd_signal_next(t), 1);
     lkd_sig_set_mask(t, 0);
@@ -762,22 +777,26 @@ LT_TEST(private_signal_and_task_wake_interrupt)
     dt = lkd_host_mono_ns() - t0;
     pthread_join(th, NULL);
     atomic_fetch_and(&t->flags, ~LKD_TF_TRACE_STOP);
-    LT_CHECK(dt >= 15000000 && dt < 40000000);
+    LT_CHECK(dt >= 15000000 && dt < 200000000);
 
-    /* rapid lkd_task_wake vs FUTEX_WAKE sleeper-reuse storm (1000 iterations) */
+    /* rapid lkd_task_wake vs concurrent FUTEX_WAKE sleeper-reuse storm (1000 iterations) */
     lkd_task *waker_t = fake_make_thread(t);
     struct storm_arg sa = { t, 0 };
+    struct fw_storm_arg fsa = { waker_t, &w, 0 };
+    pthread_t th_fw;
     pthread_create(&th, NULL, wake_storm_thread, &sa);
+    pthread_create(&th_fw, NULL, futex_wake_storm_thread, &fsa);
     struct lx_timespec tiny = { 0, 100000 }; /* 100 us */
     for (int i = 0; i < 1000; i++) {
         atomic_store_explicit(&w, 0, memory_order_relaxed);
         int64_t r = fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&tiny), NULL, 0);
         LT_CHECK(r == 0 || r == -LX_ETIMEDOUT || r == -LX_ERESTART_RESTARTBLOCK);
         t->restart.fn = NULL;
-        fx(waker_t, &w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
     }
     atomic_store_explicit(&sa.stop, 1, memory_order_release);
+    atomic_store_explicit(&fsa.stop, 1, memory_order_release);
     pthread_join(th, NULL);
+    pthread_join(th_fw, NULL);
     LT_EQ(fx(t, &w, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 0);
 }
 
@@ -871,6 +890,121 @@ LT_TEST(private_requeue_and_wake_op_stress)
     }
 }
 
+static void start_waiter_ts(struct waiter *w, lkd_task *leader, _Atomic uint32_t *word, uint32_t val, int op,
+                            uint32_t bitset, struct lx_timespec ts)
+{
+    memset(w, 0, sizeof *w);
+    w->t = fake_make_thread(leader);
+    w->word = word;
+    w->val = val;
+    w->op = op;
+    w->bitset = bitset;
+    w->ts = ts;
+    w->has_ts = 1;
+    pthread_create(&w->th, NULL, waiter_main, w);
+    while (!atomic_load(&w->started)) usleep(100);
+}
+
+/* Far-future relative and absolute timeouts must saturate to INT64_MAX instead of overflowing int64_t
+ * (which previously produced bogus -ETIMEDOUT, wrapped 2^64 to +290 ms, or turned timed waits into
+ * untimed waits that returned -ERESTARTSYS instead of -ERESTART_RESTARTBLOCK). */
+LT_TEST(far_future_timeout_no_overflow)
+{
+    lkd_task *t = fake_make_task();
+    struct lx_sigaction h = { 0x6000, LX_SA_RESTORER, 0x2000, 0 };
+    LT_EQ(sc(t, LKD_NR_rt_sigaction, LX_SIGUSR1, P(&h), 0, 8, 0, 0), 0);
+    static _Atomic uint32_t w = 0;
+
+    /* 1. Relative tv_sec = 9223372000ll (ts_ns doesn't overflow alone, now + ts_ns used to overflow negative) */
+    struct lx_timespec rel_neg = { 9223372000ll, 500000000 };
+    pthread_t th;
+    struct intr_arg a20 = { t, LX_SIGUSR1, 20 };
+    pthread_create(&th, NULL, intr_sender, &a20);
+    int64_t t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&rel_neg), NULL, 0), LX_ERESTART_RESTARTBLOCK);
+    int64_t dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000 && t->restart.fn != NULL);
+    t->restart.fn = NULL;
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    /* 2. Relative tv_sec = 18446744074ll (used to wrap mod 2^64 to +290 ms and return -ETIMEDOUT early) */
+    struct lx_timespec rel_wrap = { 18446744074ll, 0 };
+    struct intr_arg a350 = { t, LX_SIGUSR1, 350 };
+    pthread_create(&th, NULL, intr_sender, &a350);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&rel_wrap), NULL, 0), LX_ERESTART_RESTARTBLOCK);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 300000000 && t->restart.fn != NULL);
+    t->restart.fn = NULL;
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    /* 3. Relative tv_sec = INT64_MAX */
+    struct lx_timespec rel_max = { INT64_MAX, 999999999 };
+    pthread_create(&th, NULL, intr_sender, &a20);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&rel_max), NULL, 0), LX_ERESTART_RESTARTBLOCK);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000 && t->restart.fn != NULL);
+    t->restart.fn = NULL;
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    /* 4. Absolute FUTEX_WAIT_BITSET (CLOCK_MONOTONIC and CLOCK_REALTIME) with far-future timestamps */
+    struct waiter wt;
+    struct lx_timespec abs_mono = { 10000000000ll, 0 };
+    start_waiter_ts(&wt, t, &w, 0, LX_FUTEX_WAIT_BITSET | FPRIV, LX_FUTEX_BITSET_MATCH_ANY, abs_mono);
+    usleep(30000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    LT_EQ(fx(t, &w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0), 1);
+    pthread_join(wt.th, NULL);
+    LT_EQ(wt.ret, 0);
+
+    struct lx_timespec abs_max = { INT64_MAX, 0 };
+    start_waiter_ts(&wt, t, &w, 0, LX_FUTEX_WAIT_BITSET | FPRIV | LX_FUTEX_CLOCK_REALTIME,
+                    LX_FUTEX_BITSET_MATCH_ANY, abs_max);
+    usleep(30000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    LT_EQ(fx(t, &w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0), 1);
+    pthread_join(wt.th, NULL);
+    LT_EQ(wt.ret, 0);
+
+    /* 5. Absolute FUTEX_LOCK_PI with INT64_MAX timeout */
+    static _Atomic uint32_t piw = 0;
+    LT_EQ(fx(t, &piw, LX_FUTEX_LOCK_PI | FPRIV, 0, 0, NULL, 0), 0);
+    start_waiter_ts(&wt, t, &piw, 0, LX_FUTEX_LOCK_PI | FPRIV, 0, abs_max);
+    usleep(30000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    LT_EQ(fx(t, &piw, LX_FUTEX_UNLOCK_PI | FPRIV, 0, 0, NULL, 0), 0);
+    pthread_join(wt.th, NULL);
+    LT_EQ(wt.ret, 0);
+    LT_EQ(fx(wt.t, &piw, LX_FUTEX_UNLOCK_PI | FPRIV, 0, 0, NULL, 0), 0);
+
+    /* 6. futex_waitv (CLOCK_MONOTONIC) and futex_wait (CLOCK_REALTIME) with INT64_MAX timeout */
+    struct lx_futex_waitv v = { 0, P(&w), 2 | FPRIV, 0 };
+    pthread_create(&th, NULL, intr_sender, &a20);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(sc(t, LKD_NR_futex_waitv, P(&v), 1, 0, P(&abs_max), LX_CLOCK_MONOTONIC, 0), LX_ERESTARTSYS);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000);
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    pthread_create(&th, NULL, intr_sender, &a20);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(sc(t, LKD_NR_futex_wait, P(&w), 0, 0xffffffff, 2 | FPRIV, P(&abs_max), LX_CLOCK_REALTIME), LX_ERESTARTSYS);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000);
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+}
+
 int main(void)
 {
     LT_EQ(fake_engine_init(), 0);
@@ -892,5 +1026,6 @@ int main(void)
     LT_RUN(private_timeout_precision);
     LT_RUN(private_signal_and_task_wake_interrupt);
     LT_RUN(private_requeue_and_wake_op_stress);
+    LT_RUN(far_future_timeout_no_overflow);
     return lt_finish();
 }

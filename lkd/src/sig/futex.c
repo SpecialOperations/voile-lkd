@@ -30,6 +30,7 @@
 #define FX_SHM_ENTRIES 8192
 #define FX_SHM_SLEEPERS 2048
 #define FX_SLICE_NS 50000000ll
+#define FX_PRIV_SLICE_NS 1000000000ll /* 1 s cap for private timed waits (bounds post-sleep oversleep) */
 #define FX_WAITV_MAX 128
 #define FX_ROBUST_LIMIT 2048
 
@@ -39,7 +40,7 @@ struct fx_sleeper {
     _Atomic uint64_t word;   /* low 32: 0 waiting, else vec+1 of the waking entry; high 32: ring count */
     int32_t host_pid, tid;
     _Atomic uint32_t used;
-    uint32_t shared;         /* lives in the shared file: wake with os_sync SHARED */
+    uint32_t _pad;
     uint64_t task;           /* lkd_task * of the waiter, meaningful in host_pid only */
 };
 
@@ -274,7 +275,6 @@ static struct fx_sleeper *priv_sleeper_alloc(lkd_task *t)
             /* Keep the high 32-bit ring counter monotonic in case a concurrent sig_ring_futex
              * loaded this slot pointer just before it was released and reused. */
             atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
-            s->shared = 0;
             return s;
         }
     }
@@ -298,6 +298,12 @@ static struct fx_sleeper *sleeper_of(struct fx_tab *T, const struct fx_entry *e)
     return (struct fx_sleeper *)(uintptr_t)e->sleeper;
 }
 
+static inline int sleeper_is_shared(const struct fx_sleeper *s)
+{
+    const struct fx_shm *shm = __atomic_load_n(&g_shm, __ATOMIC_ACQUIRE);
+    return shm && (uintptr_t)s >= (uintptr_t)shm->s && (uintptr_t)s < (uintptr_t)(shm->s + FX_SHM_SLEEPERS);
+}
+
 /* Set the waking index (first waker wins) and wake the sleeper. Called with the entry's bucket lock
  * held, which keeps the sleeper slot alive until its owner unqueues under the same lock. */
 static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
@@ -309,19 +315,25 @@ static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
         if (atomic_compare_exchange_weak(&s->word, &w, (w & 0xffffffff00000000ull) | value)) break;
     }
     os_sync_wake_by_address_any((void *)&s->word, 8,
-                                s->shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
+                                sleeper_is_shared(s) ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 /* ---- shared sleepers for other waits of the family (ntsync.c) ---------------------------------- */
 
-static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline);
+enum { FX_CLK_HOST_MONO = 0, FX_CLK_UPTIME = 1 };
+
+static int64_t fx_clock_now(int clk)
+{
+    return clk == FX_CLK_UPTIME ? lkd_guest_clock_ns(LX_CLOCK_MONOTONIC) : lkd_host_mono_ns();
+}
+
+static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline, int clk);
 
 struct fx_sleeper *sig_shared_sleeper_get(lkd_task *t)
 {
     if (!shm_tab()) return NULL;
     struct fx_sleeper *s = shm_sleeper_alloc();
     if (!s) return NULL;
-    s->shared = 1;
     s->host_pid = (int32_t)mypid();
     s->tid = t->tid;
     s->task = (uint64_t)(uintptr_t)t;
@@ -336,7 +348,7 @@ void sig_shared_sleeper_wake(uint32_t index)
     sleeper_wake(&g_shm->s[index - 1], 1);
 }
 
-int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline) { return fx_sleep(t, s, deadline); }
+int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline) { return fx_sleep(t, s, deadline, FX_CLK_HOST_MONO); }
 
 void sig_shared_sleeper_put(struct fx_sleeper *s) { atomic_store(&s->used, 0); }
 
@@ -353,7 +365,7 @@ void sig_ring_futex(lkd_task *t)
     if (!s) return;
     atomic_fetch_add(&s->word, 1ull << 32);
     os_sync_wake_by_address_all((void *)&s->word, 8,
-                                s->shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
+                                sleeper_is_shared(s) ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 /* lkd_task_wake (core) calls this after writing the wake pipe (request sig-1): a wake from any module
@@ -453,7 +465,7 @@ static int cmpxchg_word(uint64_t gva, uint32_t *expected, uint32_t desired)
 /* ---- sleeping --------------------------------------------------------------------------------- */
 
 /* Returns 1 woken, 0 deadline, -1 interrupted. */
-static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
+static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline, int clk)
 {
     struct sig_task *st = NULL;
     if (t->proc) {
@@ -466,33 +478,40 @@ static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
         }
         atomic_store(&st->fx, s);
     }
+    int shared = sleeper_is_shared(s);
     int r;
     for (;;) {
         uint64_t w = atomic_load(&s->word);
         if ((uint32_t)w) { r = 1; break; }
         if (lkd_sig_interrupted(t)) { r = -1; break; }
-        if (!s->shared) {
+        int wr;
+        if (!shared) {
             if (deadline < 0) {
-                (void)os_sync_wait_on_address((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+                wr = os_sync_wait_on_address((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
             } else {
-                int64_t now = lkd_host_mono_ns();
+                int64_t now = fx_clock_now(clk);
                 if (now >= deadline) { r = 0; break; }
                 int64_t left = deadline - now;
-                if (left > 3600000000000ll) left = 3600000000000ll;
+                if (left > FX_PRIV_SLICE_NS) left = FX_PRIV_SLICE_NS;
                 if (left < 1000) left = 1000;
-                (void)os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                                                           OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)left);
+                wr = os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                          OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)left);
             }
         } else {
             int64_t slice = FX_SLICE_NS;
             if (deadline >= 0) {
-                int64_t now = lkd_host_mono_ns();
+                int64_t now = fx_clock_now(clk);
                 if (now >= deadline) { r = 0; break; }
                 if (deadline - now < slice) slice = deadline - now;
             }
             if (slice < 1000) slice = 1000;
-            (void)os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                                                       OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)slice);
+            wr = os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                      OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)slice);
+        }
+        if (wr < 0 && errno == EINVAL) {
+            lkd_log_once("futex: os_sync_wait_on_address returned EINVAL (shared=%d, deadline=%lld)",
+                         shared, (long long)deadline);
+            usleep(1000);
         }
     }
     if (st) atomic_store(&st->fx, NULL);
@@ -529,7 +548,7 @@ static int unqueue(struct fx_tab *T, uint32_t idx)
 /* futex_wait_multiple: queue every futex, compare its value under its bucket lock, sleep. Returns the
  * index of a woken futex (>= 0), -EAGAIN, -ETIMEDOUT, -ERESTARTSYS (interrupted), -EFAULT, -EINVAL,
  * -ENOMEM. */
-static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline, int clk)
 {
     int any_shared = 0;
     for (int i = 0; i < n; i++) {
@@ -546,7 +565,6 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
         if (!shm_tab()) return -LX_ENOMEM;
         s = shm_sleeper_alloc();
         if (!s) return -LX_ENOMEM;
-        s->shared = 1;
     } else {
         s = priv_sleeper_alloc(t);
         if (!s) return -LX_ENOMEM;
@@ -588,7 +606,7 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
         queued = i + 1;
     }
     int r = 1;
-    if (ret == 0) r = fx_sleep(t, s, deadline);
+    if (ret == 0) r = fx_sleep(t, s, deadline, clk);
     for (int i = 0; i < queued; i++) {
         (void)unqueue(w[i].T, w[i].idx);
         entry_free(w[i].T, w[i].idx);
@@ -609,29 +627,50 @@ static int read_ts(uint64_t uts, struct lx_timespec *ts)
     return 0;
 }
 
-static int64_t ts_ns(const struct lx_timespec *ts)
+static int64_t add_clock_deadline(int64_t now, int64_t rel_ns)
 {
-    int64_t s = ts->tv_sec > 100000000000ll ? 100000000000ll : ts->tv_sec;
-    return s * 1000000000ll + ts->tv_nsec;
+    if (now < 0) now = 0;
+    if (rel_ns <= 0) return now;
+    return rel_ns > INT64_MAX - now ? INT64_MAX : now + rel_ns;
 }
 
-/* Absolute guest time on CLOCK_REALTIME or CLOCK_MONOTONIC to a deadline on lkd_host_mono_ns, through the
- * guest clocks of the task module (docs/requests/sig-2.md section 3). A deadline is converted once: a later
- * change of the wall clock does not move it. */
-static int64_t abs_deadline(const struct lx_timespec *ts, int realtime)
+static int64_t rel_deadline(const struct lx_timespec *ts)
 {
-    /* the guest clocks of clock_gettime (task), not the host clock of the deadlines (sig-2 point 3) */
-    int64_t now = lkd_guest_clock_ns(realtime ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
-    int64_t rel = ts_ns(ts) - now;
-    if (rel < 0) rel = 0;
-    return lkd_host_mono_ns() + rel;
+    __int128 rel = (__int128)ts->tv_sec * 1000000000ll + ts->tv_nsec;
+    int64_t now = fx_clock_now(FX_CLK_UPTIME);
+    if (rel <= 0) return now;
+    if (rel >= INT64_MAX) return INT64_MAX;
+    return add_clock_deadline(now, (int64_t)rel);
+}
+
+/* Absolute guest time on CLOCK_REALTIME or CLOCK_MONOTONIC to a saturating non-negative deadline.
+ * Monotonic deadlines stay on guest CLOCK_MONOTONIC (Darwin CLOCK_UPTIME_RAW, matching
+ * OS_CLOCK_MACH_ABSOLUTE_TIME); realtime deadlines convert once to lkd_host_mono_ns
+ * (CLOCK_MONOTONIC_RAW, which advances across system sleep without jumping on wall-clock steps). */
+static int64_t abs_deadline(const struct lx_timespec *ts, int realtime, int *clk_out)
+{
+    __int128 target = (__int128)ts->tv_sec * 1000000000ll + ts->tv_nsec;
+    if (!realtime) {
+        *clk_out = FX_CLK_UPTIME;
+        int64_t now = fx_clock_now(FX_CLK_UPTIME);
+        if (target <= now) return now;
+        if (target >= INT64_MAX) return INT64_MAX;
+        return (int64_t)target;
+    }
+    *clk_out = FX_CLK_HOST_MONO;
+    int64_t gnow = lkd_guest_clock_ns(LX_CLOCK_REALTIME);
+    __int128 rel = target - gnow;
+    int64_t mnow = fx_clock_now(FX_CLK_HOST_MONO);
+    if (rel <= 0) return mnow;
+    if (rel >= INT64_MAX) return INT64_MAX;
+    return add_clock_deadline(mnow, (int64_t)rel);
 }
 
 /* ---- operations ------------------------------------------------------------------------------- */
 
 static int64_t futex_wait_restart(lkd_task *t);
 
-static int64_t do_wait(lkd_task *t, uint64_t uaddr, int private_hint, uint32_t val, int64_t deadline, uint32_t bitset)
+static int64_t do_wait(lkd_task *t, uint64_t uaddr, int private_hint, uint32_t val, int64_t deadline, int clk, uint32_t bitset)
 {
     if (!bitset) return -LX_EINVAL;
     struct fx_w w;
@@ -640,7 +679,7 @@ static int64_t do_wait(lkd_task *t, uint64_t uaddr, int private_hint, uint32_t v
     w.val = val;
     w.bitset = bitset;
     w.private_hint = private_hint;
-    int64_t r = wait_multi(t, &w, 1, deadline);
+    int64_t r = wait_multi(t, &w, 1, deadline, clk);
     if (r >= 0) return 0;
     if (r == -LX_ERESTARTSYS && deadline >= 0) {
         t->restart.fn = futex_wait_restart;
@@ -649,6 +688,7 @@ static int64_t do_wait(lkd_task *t, uint64_t uaddr, int private_hint, uint32_t v
         t->restart.arg[2] = val;
         t->restart.arg[3] = (uint64_t)deadline;
         t->restart.arg[4] = bitset;
+        t->restart.arg[5] = (uint64_t)clk;
         return -LX_ERESTART_RESTARTBLOCK;
     }
     return r;
@@ -656,9 +696,10 @@ static int64_t do_wait(lkd_task *t, uint64_t uaddr, int private_hint, uint32_t v
 
 static int64_t futex_wait_restart(lkd_task *t)
 {
-    uint64_t a0 = t->restart.arg[0], a1 = t->restart.arg[1], a2 = t->restart.arg[2], a3 = t->restart.arg[3], a4 = t->restart.arg[4];
+    uint64_t a0 = t->restart.arg[0], a1 = t->restart.arg[1], a2 = t->restart.arg[2], a3 = t->restart.arg[3],
+             a4 = t->restart.arg[4], a5 = t->restart.arg[5];
     t->restart.fn = NULL;
-    return do_wait(t, a0, (int)a1, (uint32_t)a2, (int64_t)a3, (uint32_t)a4);
+    return do_wait(t, a0, (int)a1, (uint32_t)a2, (int64_t)a3, (int)a5, (uint32_t)a4);
 }
 
 static int64_t do_wake(lkd_task *t, uint64_t uaddr, int private_hint, int nr, uint32_t bitset, int strict)
@@ -793,7 +834,7 @@ static int has_pi_waiter(struct fx_tab *T, uint32_t b, const struct lkd_futex_ke
     return 0;
 }
 
-static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline, int trylock)
+static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline, int clk, int trylock)
 {
     struct lkd_futex_key k;
     int e = fx_key(t, uaddr, ph, &k);
@@ -830,7 +871,7 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
     }
     /* queue as a PI waiter and sleep until the owner hands the lock over */
     struct fx_sleeper *s;
-    if (T->shared) { s = shm_sleeper_alloc(); if (!s) return -LX_ENOMEM; s->shared = 1; }
+    if (T->shared) { s = shm_sleeper_alloc(); if (!s) return -LX_ENOMEM; }
     else { s = priv_sleeper_alloc(t); if (!s) return -LX_ENOMEM; }
     s->host_pid = (int32_t)mypid();
     s->tid = t->tid;
@@ -864,7 +905,7 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
         hb_waiters_inc(T, b);
         list_append(T, b, idx);
         bucket_unlock(T, b);
-        int r = fx_sleep(t, s, deadline);
+        int r = fx_sleep(t, s, deadline, clk);
         bucket_lock(T, b);
         int st = en->state;
         if (st == FXS_QUEUED) list_remove(T, idx);
@@ -946,26 +987,27 @@ LKD_SYSCALL(futex)
     if (clockrt && cmd != LX_FUTEX_WAIT_BITSET && cmd != LX_FUTEX_WAIT_REQUEUE_PI && cmd != LX_FUTEX_LOCK_PI2)
         return -LX_ENOSYS;
     int64_t deadline = -1;
+    int clk = FX_CLK_HOST_MONO;
     if (utime && cmd_has_timeout(cmd)) {
         struct lx_timespec ts;
         int e = read_ts(utime, &ts);
         if (e < 0) return e;
-        if (cmd == LX_FUTEX_WAIT) deadline = lkd_host_mono_ns() + ts_ns(&ts);
-        else if (cmd == LX_FUTEX_LOCK_PI) deadline = abs_deadline(&ts, 1);
-        else deadline = abs_deadline(&ts, clockrt);
+        if (cmd == LX_FUTEX_WAIT) { clk = FX_CLK_UPTIME; deadline = rel_deadline(&ts); }
+        else if (cmd == LX_FUTEX_LOCK_PI) deadline = abs_deadline(&ts, 1, &clk);
+        else deadline = abs_deadline(&ts, clockrt, &clk);
     }
     int val2 = (int)(uint32_t)utime;
     switch (cmd) {
-    case LX_FUTEX_WAIT: return do_wait(t, uaddr, ph, val, deadline, LX_FUTEX_BITSET_MATCH_ANY);
-    case LX_FUTEX_WAIT_BITSET: return do_wait(t, uaddr, ph, val, deadline, val3);
+    case LX_FUTEX_WAIT: return do_wait(t, uaddr, ph, val, deadline, clk, LX_FUTEX_BITSET_MATCH_ANY);
+    case LX_FUTEX_WAIT_BITSET: return do_wait(t, uaddr, ph, val, deadline, clk, val3);
     case LX_FUTEX_WAKE: return do_wake(t, uaddr, ph, (int)val, LX_FUTEX_BITSET_MATCH_ANY, 0);
     case LX_FUTEX_WAKE_BITSET: return do_wake(t, uaddr, ph, (int)val, val3, 0);
     case LX_FUTEX_REQUEUE: return do_requeue(t, uaddr, ph, uaddr2, ph, (int)val, val2, NULL);
     case LX_FUTEX_CMP_REQUEUE: return do_requeue(t, uaddr, ph, uaddr2, ph, (int)val, val2, &val3);
     case LX_FUTEX_WAKE_OP: return do_wake_op(t, uaddr, uaddr2, ph, (int)val, val2, val3);
     case LX_FUTEX_LOCK_PI:
-    case LX_FUTEX_LOCK_PI2: return do_lock_pi(t, uaddr, ph, deadline, 0);
-    case LX_FUTEX_TRYLOCK_PI: return do_lock_pi(t, uaddr, ph, -1, 1);
+    case LX_FUTEX_LOCK_PI2: return do_lock_pi(t, uaddr, ph, deadline, clk, 0);
+    case LX_FUTEX_TRYLOCK_PI: return do_lock_pi(t, uaddr, ph, -1, FX_CLK_HOST_MONO, 1);
     case LX_FUTEX_UNLOCK_PI: return do_unlock_pi(t, uaddr, ph);
     case LX_FUTEX_WAIT_REQUEUE_PI:
     case LX_FUTEX_CMP_REQUEUE_PI:
@@ -988,15 +1030,16 @@ static int futex2_flags_ok(uint32_t flags)
     return (flags & FUTEX2_SIZE_MASK) == FUTEX2_SIZE_U32;
 }
 
-static int futex2_timeout(uint64_t uts, int clockid, int64_t *deadline)
+static int futex2_timeout(uint64_t uts, int clockid, int64_t *deadline, int *clk)
 {
     *deadline = -1;
+    *clk = FX_CLK_HOST_MONO;
     if (!uts) return 0;
     if (clockid != LX_CLOCK_REALTIME && clockid != LX_CLOCK_MONOTONIC) return -LX_EINVAL;
     struct lx_timespec ts;
     int e = read_ts(uts, &ts);
     if (e < 0) return e;
-    *deadline = abs_deadline(&ts, clockid == LX_CLOCK_REALTIME);
+    *deadline = abs_deadline(&ts, clockid == LX_CLOCK_REALTIME, clk);
     return 0;
 }
 
@@ -1025,12 +1068,13 @@ LKD_SYSCALL(futex_waitv)
     if (flags) return -LX_EINVAL;
     if (!n || n > FX_WAITV_MAX || !uw) return -LX_EINVAL;
     int64_t deadline;
-    int e = futex2_timeout(LKD_ARGP(3), LKD_ARGI(4), &deadline);
+    int clk;
+    int e = futex2_timeout(LKD_ARGP(3), LKD_ARGI(4), &deadline, &clk);
     if (e < 0) return e;
     struct fx_w *w = calloc(n, sizeof *w);
     if (!w) return -LX_ENOMEM;
     e = parse_waitv(uw, n, w);
-    int64_t r = e < 0 ? e : wait_multi(t, w, (int)n, deadline);
+    int64_t r = e < 0 ? e : wait_multi(t, w, (int)n, deadline, clk);
     free(w);
     return r;
 }
@@ -1052,9 +1096,10 @@ LKD_SYSCALL(futex_wait)
     if (!futex2_flags_ok(flags)) return -LX_EINVAL;
     if ((val >> 32) || (mask >> 32)) return -LX_EINVAL;
     int64_t deadline;
-    int e = futex2_timeout(LKD_ARGP(4), LKD_ARGI(5), &deadline);
+    int clk;
+    int e = futex2_timeout(LKD_ARGP(4), LKD_ARGI(5), &deadline, &clk);
     if (e < 0) return e;
-    int64_t r = do_wait(t, LKD_ARGP(0), (flags & FUTEX2_PRIVATE) != 0, (uint32_t)val, deadline, (uint32_t)mask);
+    int64_t r = do_wait(t, LKD_ARGP(0), (flags & FUTEX2_PRIVATE) != 0, (uint32_t)val, deadline, clk, (uint32_t)mask);
     /* futex_wait(2) has no restart block: an interrupted wait with a timeout ends with EINTR (the
      * __futex_wait path returns -ERESTARTSYS only without timeout). */
     if (r == -LX_ERESTART_RESTARTBLOCK) { t->restart.fn = NULL; return -LX_ERESTARTSYS; }
