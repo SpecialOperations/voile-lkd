@@ -7,16 +7,14 @@
  *     (backing object and offset, equal in every process of the family). Its bucket locks are spin
  *     words holding the holder's host pid; a waiter that finds the holder dead takes the lock over.
  *     Zero-filled memory is an empty table, so the file needs no initialisation.
- * A waiting thread owns one sleeper. Private-only waits sleep on the task's wake pipe (so
- * lkd_task_wake, signals and kicks end them like every other LKD wait). A wait that involves a shared
- * key sleeps with os_sync_wait_on_address(SHARED) on a 64-bit word of a sleeper slot in the shared
- * file: wakers of any process set the low half, signal generation bumps the high half (sig_ring_futex),
- * and the sleep is cut in 50 ms slices so that an interruption nobody rang (another module's
- * lkd_task_wake) is still seen. */
+ * A waiting thread owns one sleeper. Both private and shared waits sleep with
+ * os_sync_wait_on_address[_with_timeout] on a 64-bit word of a sleeper slot (private pool in process
+ * memory for LKD_FK_PRIVATE, shared file for LKD_FK_SHARED): wakers set the low half, signal
+ * generation and lkd_task_wake bump the high half (sig_ring_futex). Shared sleeps are cut in 50 ms
+ * slices so an interruption from another process without a ring is still seen. */
 #include <fcntl.h>
 #include <os/lock.h>
 #include <os/os_sync_wait_on_address.h>
-#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -28,6 +26,7 @@
 
 #define FX_NB 256
 #define FX_PRIV_ENTRIES 4096
+#define FX_PRIV_SLEEPERS 4096
 #define FX_SHM_ENTRIES 8192
 #define FX_SHM_SLEEPERS 2048
 #define FX_SLICE_NS 50000000ll
@@ -44,6 +43,11 @@ struct fx_sleeper {
     uint64_t task;           /* lkd_task * of the waiter, meaningful in host_pid only */
 };
 
+struct fx_priv_sleeper {
+    _Alignas(64) struct fx_sleeper s;
+};
+_Static_assert(sizeof(struct fx_priv_sleeper) == 64, "fx_priv_sleeper cache line");
+
 struct fx_entry {
     uint32_t next, prev;     /* 1-based indices; 0 = none */
     uint32_t bucket;
@@ -58,7 +62,7 @@ struct fx_entry {
     uint64_t sleeper;        /* private table: host pointer; shared table: sleeper index + 1 */
 };
 
-struct fx_bucket { _Atomic uint32_t lock; uint32_t head, tail, count; };
+struct fx_bucket { _Atomic uint32_t lock; _Atomic uint32_t waiters; uint32_t head, tail, count; };
 
 struct fx_shm {
     struct fx_bucket b[FX_NB];
@@ -74,6 +78,7 @@ struct fx_priv {
     os_unfair_lock alloc_lock;
     uint32_t ehint;
     struct fx_entry e[FX_PRIV_ENTRIES];
+    struct fx_priv_sleeper s[FX_PRIV_SLEEPERS];
 };
 
 struct fx_tab {
@@ -246,7 +251,7 @@ static struct fx_sleeper *shm_sleeper_alloc(void)
         uint32_t i = (g_shm->shint + k) % FX_SHM_SLEEPERS;
         if (!atomic_load(&g_shm->s[i].used)) {
             s = &g_shm->s[i];
-            atomic_store(&s->word, 0);
+            atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
             atomic_store(&s->used, 1);
             g_shm->shint = (i + 1) % FX_SHM_SLEEPERS;
             break;
@@ -254,6 +259,31 @@ static struct fx_sleeper *shm_sleeper_alloc(void)
     }
     spin_unlock(&g_shm->alloc_lock);
     return s;
+}
+
+static struct fx_sleeper *priv_sleeper_alloc(lkd_task *t)
+{
+    uint32_t start = t ? (uint32_t)t->tid % FX_PRIV_SLEEPERS : 0;
+    for (uint32_t k = 0; k < FX_PRIV_SLEEPERS; k++) {
+        uint32_t i = (start + k) % FX_PRIV_SLEEPERS;
+        if (atomic_load_explicit(&g_priv.s[i].s.used, memory_order_relaxed)) continue;
+        uint32_t z = 0;
+        if (atomic_compare_exchange_strong_explicit(&g_priv.s[i].s.used, &z, 1,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            struct fx_sleeper *s = &g_priv.s[i].s;
+            /* Keep the high 32-bit ring counter monotonic in case a concurrent sig_ring_futex
+             * loaded this slot pointer just before it was released and reused. */
+            atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
+            s->shared = 0;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void sleeper_free(struct fx_sleeper *s)
+{
+    if (s) atomic_store_explicit(&s->used, 0, memory_order_release);
 }
 
 static uint64_t sleeper_ref(struct fx_tab *T, struct fx_sleeper *s)
@@ -269,7 +299,7 @@ static struct fx_sleeper *sleeper_of(struct fx_tab *T, const struct fx_entry *e)
 }
 
 /* Set the waking index (first waker wins) and wake the sleeper. Called with the entry's bucket lock
- * held, which keeps a stack sleeper alive: its owner unqueues under the same lock before returning. */
+ * held, which keeps the sleeper slot alive until its owner unqueues under the same lock. */
 static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
 {
     if (!s) return;
@@ -278,8 +308,8 @@ static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
         if ((uint32_t)w) return;
         if (atomic_compare_exchange_weak(&s->word, &w, (w & 0xffffffff00000000ull) | value)) break;
     }
-    if (s->shared) os_sync_wake_by_address_any((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
-    else lkd_task_wake((lkd_task *)(uintptr_t)s->task);
+    os_sync_wake_by_address_any((void *)&s->word, 8,
+                                s->shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 /* ---- shared sleepers for other waits of the family (ntsync.c) ---------------------------------- */
@@ -320,22 +350,42 @@ void sig_ring_futex(lkd_task *t)
     struct sig_task *st = __atomic_load_n((struct sig_task **)&t->pending.queue, __ATOMIC_ACQUIRE);
     if (!st) return;
     struct fx_sleeper *s = atomic_load(&st->fx);
-    if (!s || !s->shared) return;
+    if (!s) return;
     atomic_fetch_add(&s->word, 1ull << 32);
-    os_sync_wake_by_address_all((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    os_sync_wake_by_address_all((void *)&s->word, 8,
+                                s->shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 /* lkd_task_wake (core) calls this after writing the wake pipe (request sig-1): a wake from any module
- * (ptrace, task) also ends a shared-key futex sleep, which does not poll the pipe. */
+ * (ptrace, task) also ends a futex sleep, which does not poll the pipe. */
 void lkd_sig_wake_hook(lkd_task *t) { sig_ring_futex(t); }
 
 /* ---- bucket lists ----------------------------------------------------------------------------- */
+
+static inline void hb_waiters_inc(struct fx_tab *T, uint32_t b)
+{
+    atomic_fetch_add_explicit(&T->b[b].waiters, 1, memory_order_relaxed);
+    /* Full fence (dmb ish on arm64) orders waiters++ before the waiter reads *uaddr. */
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
+static inline void hb_waiters_dec(struct fx_tab *T, uint32_t b)
+{
+    atomic_fetch_sub_explicit(&T->b[b].waiters, 1, memory_order_release);
+}
+
+static inline uint32_t hb_waiters_pending(struct fx_tab *T, uint32_t b)
+{
+    /* Full fence orders the waker's *uaddr store before loading waiters. */
+    atomic_thread_fence(memory_order_seq_cst);
+    return atomic_load_explicit(&T->b[b].waiters, memory_order_relaxed);
+}
 
 static void list_append(struct fx_tab *T, uint32_t b, uint32_t idx)
 {
     struct fx_bucket *bk = &T->b[b];
     struct fx_entry *e = &T->e[idx - 1];
-    e->bucket = b;
+    __atomic_store_n(&e->bucket, b, __ATOMIC_RELEASE);
     e->next = 0;
     e->prev = bk->tail;
     if (bk->tail) T->e[bk->tail - 1].next = idx;
@@ -354,6 +404,7 @@ static void list_remove(struct fx_tab *T, uint32_t idx)
     else bk->tail = e->prev;
     e->next = e->prev = 0;
     if (bk->count) bk->count--;
+    hb_waiters_dec(T, e->bucket);
 }
 
 static int key_match(const struct fx_entry *e, const struct lkd_futex_key *k)
@@ -405,11 +456,14 @@ static int cmpxchg_word(uint64_t gva, uint32_t *expected, uint32_t desired)
 static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
 {
     struct sig_task *st = NULL;
-    if (s->shared) {
-        struct lkd_sigproc *sp = sig_proc(t->proc);
-        sig_lock(sp);
-        st = sig_task_of(t);
-        sig_unlock(sp);
+    if (t->proc) {
+        st = __atomic_load_n((struct sig_task **)&t->pending.queue, __ATOMIC_ACQUIRE);
+        if (!st) {
+            struct lkd_sigproc *sp = sig_proc(t->proc);
+            sig_lock(sp);
+            st = sig_task_of(t);
+            sig_unlock(sp);
+        }
         atomic_store(&st->fx, s);
     }
     int r;
@@ -417,20 +471,25 @@ static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
         uint64_t w = atomic_load(&s->word);
         if ((uint32_t)w) { r = 1; break; }
         if (lkd_sig_interrupted(t)) { r = -1; break; }
-        int64_t now = lkd_host_mono_ns();
-        if (deadline >= 0 && now >= deadline) { r = 0; break; }
         if (!s->shared) {
-            int ms = -1;
-            if (deadline >= 0) {
+            if (deadline < 0) {
+                (void)os_sync_wait_on_address((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            } else {
+                int64_t now = lkd_host_mono_ns();
+                if (now >= deadline) { r = 0; break; }
                 int64_t left = deadline - now;
-                ms = (int)((left + 999999) / 1000000);
+                if (left > 3600000000000ll) left = 3600000000000ll;
+                if (left < 1000) left = 1000;
+                (void)os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                           OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)left);
             }
-            struct pollfd p = { .fd = t->wake_rd, .events = POLLIN, .revents = 0 };
-            int pr = poll(&p, 1, ms);
-            if (pr > 0) { char buf[64]; while (read(t->wake_rd, buf, sizeof buf) > 0) { } }
         } else {
             int64_t slice = FX_SLICE_NS;
-            if (deadline >= 0 && deadline - now < slice) slice = deadline - now;
+            if (deadline >= 0) {
+                int64_t now = lkd_host_mono_ns();
+                if (now >= deadline) { r = 0; break; }
+                if (deadline - now < slice) slice = deadline - now;
+            }
             if (slice < 1000) slice = 1000;
             (void)os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
                                                        OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)slice);
@@ -482,16 +541,15 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
         w[i].idx = 0;
         any_shared |= w[i].T->shared;
     }
-    struct fx_sleeper local, *s;
+    struct fx_sleeper *s;
     if (any_shared) {
         if (!shm_tab()) return -LX_ENOMEM;
         s = shm_sleeper_alloc();
         if (!s) return -LX_ENOMEM;
         s->shared = 1;
     } else {
-        memset(&local, 0, sizeof local);
-        s = &local;
-        s->shared = 0;
+        s = priv_sleeper_alloc(t);
+        if (!s) return -LX_ENOMEM;
     }
     s->host_pid = (int32_t)mypid();
     s->tid = t->tid;
@@ -513,10 +571,12 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
         e->host_pid = (int32_t)mypid();
         e->sleeper = sleeper_ref(w[i].T, s);
         e->state = FXS_QUEUED;
+        hb_waiters_inc(w[i].T, w[i].b);
         bucket_lock(w[i].T, w[i].b);
         uint32_t cur;
         int ge = get_word(w[i].uaddr, &cur);
         if (ge < 0 || cur != w[i].val) {
+            hb_waiters_dec(w[i].T, w[i].b);
             bucket_unlock(w[i].T, w[i].b);
             entry_free(w[i].T, idx);
             ret = ge < 0 ? ge : -LX_EAGAIN;
@@ -534,7 +594,7 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
         entry_free(w[i].T, w[i].idx);
     }
     uint32_t woke = (uint32_t)atomic_load(&s->word);
-    if (any_shared) atomic_store(&s->used, 0);
+    sleeper_free(s);
     if (woke) return (int64_t)(woke - 1); /* a wake beats a timeout, a signal or a later mismatch */
     if (ret) return ret;
     return r == 0 ? -LX_ETIMEDOUT : -LX_ERESTARTSYS;
@@ -611,10 +671,7 @@ static int64_t do_wake(lkd_task *t, uint64_t uaddr, int private_hint, int nr, ui
     struct fx_tab *T = tab_for(&k);
     if (!T) return 0;
     uint32_t b = hash_key(&k);
-    /* No unlocked "waiters pending" shortcut: a waiter reads the futex word before it is counted in the
-     * bucket, so a waker that stores the word and then reads a zero count could miss a waiter that read
-     * the old value (lost wake-up, MESURE: test_sig_futex mutex_contention hung about once in 20 runs).
-     * Linux counts the waiter before reading the word (futex_q_lock: hb_waiters_inc then smp_mb). */
+    if (!hb_waiters_pending(T, b)) return 0;
     bucket_lock(T, b);
     int r = wake_locked(T, b, &k, nr, bitset, 1);
     bucket_unlock(T, b);
@@ -653,6 +710,7 @@ static int64_t do_requeue(lkd_task *t, uint64_t u1, int ph1, uint64_t u2, int ph
                 en->state = FXS_WOKEN;
                 sleeper_wake(sleeper_of(T1, en), en->vec + 1);
             } else {
+                hb_waiters_inc(T2, b2);
                 list_remove(T1, i);
                 en->key_kind = k2.kind;
                 en->key_a = k2.a;
@@ -771,14 +829,14 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
         break;
     }
     /* queue as a PI waiter and sleep until the owner hands the lock over */
-    struct fx_sleeper local, *s;
+    struct fx_sleeper *s;
     if (T->shared) { s = shm_sleeper_alloc(); if (!s) return -LX_ENOMEM; s->shared = 1; }
-    else { memset(&local, 0, sizeof local); s = &local; }
+    else { s = priv_sleeper_alloc(t); if (!s) return -LX_ENOMEM; }
     s->host_pid = (int32_t)mypid();
     s->tid = t->tid;
     s->task = (uint64_t)(uintptr_t)t;
     uint32_t idx = entry_alloc(T);
-    if (!idx) { if (T->shared) atomic_store(&s->used, 0); return -LX_ENOMEM; }
+    if (!idx) { sleeper_free(s); return -LX_ENOMEM; }
     struct fx_entry *en = &T->e[idx - 1];
     en->key_kind = k.kind; en->key_a = k.a; en->key_b = k.b;
     en->pi = 1; en->bitset = LX_FUTEX_BITSET_MATCH_ANY; en->uaddr = uaddr;
@@ -802,7 +860,8 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
             if (c != 0) { bucket_unlock(T, b); if (c < 0) { ret = c; break; } continue; }
         }
         en->state = FXS_QUEUED;
-        atomic_store(&s->word, atomic_load(&s->word) & 0xffffffff00000000ull);
+        atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
+        hb_waiters_inc(T, b);
         list_append(T, b, idx);
         bucket_unlock(T, b);
         int r = fx_sleep(t, s, deadline);
@@ -818,7 +877,7 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
         /* woken without ownership (robust death handoff races): try again */
     }
     entry_free(T, idx);
-    if (T->shared) atomic_store(&s->used, 0);
+    sleeper_free(s);
     return ret;
 }
 

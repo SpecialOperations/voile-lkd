@@ -584,6 +584,293 @@ LT_TEST(shared_futex_across_fork)
     munmap((void *)pg, 16384);
 }
 
+
+/* ---- additional private os_sync & waiter-counter stress tests --------------------------------- */
+
+struct pw_pair {
+    lkd_task *t_wait;
+    lkd_task *t_wake;
+    _Atomic uint32_t w;
+    _Atomic uint32_t ack;
+    int iters;
+    int bad;
+};
+static void *pw_waiter(void *p)
+{
+    struct pw_pair *r = p;
+    lkd_set_current(r->t_wait);
+    for (int i = 0; i < r->iters; i++) {
+        while (atomic_load_explicit(&r->w, memory_order_acquire) == 0) {
+            int64_t ret = fx(r->t_wait, &r->w, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0);
+            if (ret != 0 && ret != -LX_EAGAIN) { r->bad++; break; }
+        }
+        atomic_store_explicit(&r->w, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->ack, 1, memory_order_release);
+        fx(r->t_wait, &r->ack, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
+    }
+    return NULL;
+}
+static void *pw_waker(void *p)
+{
+    struct pw_pair *r = p;
+    lkd_set_current(r->t_wake);
+    for (int i = 0; i < r->iters; i++) {
+        atomic_store_explicit(&r->w, 1, memory_order_release);
+        fx(r->t_wake, &r->w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
+        while (atomic_load_explicit(&r->ack, memory_order_acquire) == 0) {
+            int64_t ret = fx(r->t_wake, &r->ack, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0);
+            if (ret != 0 && ret != -LX_EAGAIN) { r->bad++; break; }
+        }
+        atomic_store_explicit(&r->ack, 0, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+LT_TEST(private_wait_wake_race)
+{
+    enum { NPAIRS = 4, ITERS = 5000 };
+    struct pw_pair pairs[NPAIRS];
+    pthread_t th_wait[NPAIRS], th_wake[NPAIRS];
+    for (int i = 0; i < NPAIRS; i++) {
+        memset(&pairs[i], 0, sizeof pairs[i]);
+        pairs[i].t_wait = fake_make_thread(g_main);
+        pairs[i].t_wake = fake_make_thread(g_main);
+        pairs[i].iters = ITERS;
+        pthread_create(&th_wait[i], NULL, pw_waiter, &pairs[i]);
+        pthread_create(&th_wake[i], NULL, pw_waker, &pairs[i]);
+    }
+    for (int i = 0; i < NPAIRS; i++) {
+        pthread_join(th_wait[i], NULL);
+        pthread_join(th_wake[i], NULL);
+        LT_EQ(pairs[i].bad, 0);
+    }
+    /* uncontended FUTEX_WAKE fast path skips bucket lock and returns 0 */
+    static _Atomic uint32_t idle = 0;
+    for (int i = 0; i < 10000; i++) LT_EQ(fx(g_main, &idle, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0), 0);
+}
+
+struct to_race {
+    lkd_task *t;
+    _Atomic uint32_t *w;
+    int64_t ret;
+    _Atomic int ready;
+};
+static void *to_race_waiter(void *p)
+{
+    struct to_race *r = p;
+    lkd_set_current(r->t);
+    struct lx_timespec ts = { 0, 1000000 }; /* 1 ms */
+    atomic_store_explicit(&r->ready, 1, memory_order_release);
+    r->ret = fx(r->t, r->w, LX_FUTEX_WAIT | FPRIV, 0, P(&ts), NULL, 0);
+    return NULL;
+}
+
+LT_TEST(private_timeout_precision)
+{
+    static _Atomic uint32_t w = 0;
+    /* short relative timeout (5 ms) */
+    struct lx_timespec ts = { 0, 5000000 };
+    int64_t t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(g_main, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&ts), NULL, 0), LX_ETIMEDOUT);
+    int64_t dt = lkd_host_mono_ns() - t0;
+    LT_CHECK(dt >= 4000000 && dt < 200000000);
+
+    /* absolute CLOCK_MONOTONIC short timeout */
+    int64_t gm = lkd_guest_clock_ns(LX_CLOCK_MONOTONIC) + 5000000;
+    struct lx_timespec mabs = { gm / 1000000000, gm % 1000000000 };
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(g_main, &w, LX_FUTEX_WAIT_BITSET | FPRIV, 0, P(&mabs), NULL, LX_FUTEX_BITSET_MATCH_ANY), LX_ETIMEDOUT);
+    dt = lkd_host_mono_ns() - t0;
+    LT_CHECK(dt >= 4000000 && dt < 200000000);
+
+    /* absolute CLOCK_REALTIME short timeout */
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    struct lx_timespec rabs = { now.tv_sec, now.tv_nsec + 5000000 };
+    if (rabs.tv_nsec >= 1000000000) { rabs.tv_sec++; rabs.tv_nsec -= 1000000000; }
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(g_main, &w, LX_FUTEX_WAIT_BITSET | FPRIV | LX_FUTEX_CLOCK_REALTIME, 0, P(&rabs), NULL, LX_FUTEX_BITSET_MATCH_ANY), LX_ETIMEDOUT);
+    dt = lkd_host_mono_ns() - t0;
+    LT_CHECK(dt >= 4000000 && dt < 200000000);
+
+    /* wake vs 1 ms timeout race: waiter returns 0, -EAGAIN, or -ETIMEDOUT; waiter count balances to 0 */
+    lkd_task *wt = fake_make_thread(g_main);
+    for (int i = 0; i < 500; i++) {
+        atomic_store_explicit(&w, 0, memory_order_relaxed);
+        struct to_race r = { wt, &w, -1, 0 };
+        pthread_t th;
+        pthread_create(&th, NULL, to_race_waiter, &r);
+        while (!atomic_load_explicit(&r.ready, memory_order_acquire)) sched_yield();
+        if (i & 1) sched_yield();
+        atomic_store_explicit(&w, 1, memory_order_release);
+        fx(g_main, &w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
+        pthread_join(th, NULL);
+        LT_CHECK(r.ret == 0 || r.ret == -LX_EAGAIN || r.ret == -LX_ETIMEDOUT);
+    }
+    LT_EQ(fx(g_main, &w, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 0);
+}
+
+struct storm_arg {
+    lkd_task *target;
+    _Atomic int stop;
+};
+static void *wake_storm_thread(void *p)
+{
+    struct storm_arg *a = p;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        lkd_task_wake(a->target);
+        sched_yield();
+    }
+    return NULL;
+}
+
+LT_TEST(private_signal_and_task_wake_interrupt)
+{
+    lkd_task *t = fake_make_task();
+    struct lx_sigaction h = { 0x6000, LX_SA_RESTORER, 0x2000, 0 };
+    LT_EQ(sc(t, LKD_NR_rt_sigaction, LX_SIGUSR1, P(&h), 0, 8, 0, 0), 0);
+    static _Atomic uint32_t w = 0;
+
+    /* untimed private wait interrupted by signal at 20 ms */
+    pthread_t th;
+    struct intr_arg a = { t, LX_SIGUSR1, 20 };
+    pthread_create(&th, NULL, intr_sender, &a);
+    int64_t t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0), LX_ERESTARTSYS);
+    int64_t dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000 && dt < 45000000);
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    /* timed private wait interrupted by signal */
+    struct lx_timespec ts = { 0, 500000000 };
+    pthread_create(&th, NULL, intr_sender, &a);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&ts), NULL, 0), LX_ERESTART_RESTARTBLOCK);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    LT_CHECK(dt >= 15000000 && dt < 45000000);
+    t->restart.fn = NULL;
+    LT_EQ(lkd_signal_next(t), 1);
+    lkd_sig_set_mask(t, 0);
+
+    /* private wait interrupted by lkd_task_wake (ptrace trap_waker) */
+    pthread_create(&th, NULL, trap_waker, t);
+    t0 = lkd_host_mono_ns();
+    LT_ERRNO(fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0), LX_ERESTARTSYS);
+    dt = lkd_host_mono_ns() - t0;
+    pthread_join(th, NULL);
+    atomic_fetch_and(&t->flags, ~LKD_TF_TRACE_STOP);
+    LT_CHECK(dt >= 15000000 && dt < 40000000);
+
+    /* rapid lkd_task_wake vs FUTEX_WAKE sleeper-reuse storm (1000 iterations) */
+    lkd_task *waker_t = fake_make_thread(t);
+    struct storm_arg sa = { t, 0 };
+    pthread_create(&th, NULL, wake_storm_thread, &sa);
+    struct lx_timespec tiny = { 0, 100000 }; /* 100 us */
+    for (int i = 0; i < 1000; i++) {
+        atomic_store_explicit(&w, 0, memory_order_relaxed);
+        int64_t r = fx(t, &w, LX_FUTEX_WAIT | FPRIV, 0, P(&tiny), NULL, 0);
+        LT_CHECK(r == 0 || r == -LX_ETIMEDOUT || r == -LX_ERESTART_RESTARTBLOCK);
+        t->restart.fn = NULL;
+        fx(waker_t, &w, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0);
+    }
+    atomic_store_explicit(&sa.stop, 1, memory_order_release);
+    pthread_join(th, NULL);
+    LT_EQ(fx(t, &w, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 0);
+}
+
+struct wakeop_worker {
+    lkd_task *t;
+    _Atomic uint32_t *a;
+    _Atomic uint32_t *b;
+    _Atomic int done_count;
+};
+static void *wakeop_waiter(void *p)
+{
+    struct wakeop_worker *wk = p;
+    lkd_set_current(wk->t);
+    while (atomic_load_explicit(wk->b, memory_order_acquire) == 0) {
+        int64_t r = fx(wk->t, wk->b, LX_FUTEX_WAIT | FPRIV, 0, 0, NULL, 0);
+        if (r == 0 || r == -LX_EAGAIN) break;
+    }
+    atomic_fetch_add_explicit(&wk->done_count, 1, memory_order_relaxed);
+    return NULL;
+}
+
+LT_TEST(private_requeue_and_wake_op_stress)
+{
+    /* Use distinct addresses likely hashing to different buckets; u2 has zero initial waiters. */
+    static _Atomic uint32_t pad[64];
+    _Atomic uint32_t *u1 = &pad[0], *u2 = &pad[37];
+    atomic_store(u1, 0);
+    atomic_store(u2, 0);
+
+    struct waiter ws[6];
+    for (int i = 0; i < 6; i++) start_waiter(&ws[i], g_main, u1, 0, LX_FUTEX_WAIT | FPRIV, 0);
+    settle();
+    /* Requeue 4 waiters from u1 -> u2, wake 1 on u1. u2 initially had 0 waiters. */
+    LT_EQ(fx(g_main, u1, LX_FUTEX_CMP_REQUEUE | FPRIV, 1, 4, (void *)u2, 0), 5);
+    wait_done(ws, 6, 1);
+    LT_EQ(count_done(ws, 6), 1);
+    /* Must NOT be skipped by hb_waiters_pending on u2! */
+    LT_EQ(fx(g_main, u2, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 4);
+    LT_EQ(fx(g_main, u1, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 1);
+    wait_done(ws, 6, 6);
+    for (int i = 0; i < 6; i++) { pthread_join(ws[i].th, NULL); LT_EQ(ws[i].ret, 0); }
+
+    /* Timed-out requeued waiter unqueues cleanly from destination bucket (u2). */
+    struct waiter wt;
+    memset(&wt, 0, sizeof wt);
+    wt.t = fake_make_thread(g_main);
+    wt.word = u1;
+    wt.val = 0;
+    wt.op = LX_FUTEX_WAIT | FPRIV;
+    wt.ts = (struct lx_timespec){ 0, 30000000 }; /* 30 ms */
+    wt.has_ts = 1;
+    pthread_create(&wt.th, NULL, waiter_main, &wt);
+    while (!atomic_load(&wt.started)) usleep(100);
+    usleep(5000);
+    LT_EQ(fx(g_main, u1, LX_FUTEX_REQUEUE | FPRIV, 0, 1, (void *)u2, 0), 1);
+    pthread_join(wt.th, NULL);
+    LT_ERRNO(wt.ret, LX_ETIMEDOUT);
+    LT_EQ(fx(g_main, u2, LX_FUTEX_WAKE | FPRIV, 10, 0, NULL, 0), 0);
+
+    /* Selective bitset wakes across multiple masks */
+    struct waiter wb[3];
+    start_waiter(&wb[0], g_main, u1, 0, LX_FUTEX_WAIT_BITSET | FPRIV, 0x1);
+    start_waiter(&wb[1], g_main, u1, 0, LX_FUTEX_WAIT_BITSET | FPRIV, 0x2);
+    start_waiter(&wb[2], g_main, u1, 0, LX_FUTEX_WAIT_BITSET | FPRIV, 0x4);
+    settle();
+    LT_EQ(fx(g_main, u1, LX_FUTEX_WAKE_BITSET | FPRIV, 10, 0, NULL, 0x2), 1);
+    wait_done(wb, 3, 1);
+    LT_EQ(atomic_load(&wb[1].done), 1);
+    LT_EQ(fx(g_main, u1, LX_FUTEX_WAKE_BITSET | FPRIV, 10, 0, NULL, 0x5), 2);
+    for (int i = 0; i < 3; i++) { pthread_join(wb[i].th, NULL); LT_EQ(wb[i].ret, 0); }
+
+    /* Multi-thread FUTEX_WAKE_OP contention */
+    atomic_store(u1, 0);
+    atomic_store(u2, 0);
+    struct wakeop_worker ww[4];
+    pthread_t wth[4];
+    for (int i = 0; i < 4; i++) {
+        ww[i].t = fake_make_thread(g_main);
+        ww[i].a = u1;
+        ww[i].b = u2;
+        atomic_init(&ww[i].done_count, 0);
+        pthread_create(&wth[i], NULL, wakeop_waiter, &ww[i]);
+    }
+    settle();
+    int64_t woken = fx(g_main, u1, LX_FUTEX_WAKE_OP | FPRIV, 1, 4, (void *)u2, FUTEX_OP(0, 1, 0, 0));
+    LT_EQ(woken, 4);
+    LT_EQ(atomic_load(u2), 1);
+    for (int i = 0; i < 4; i++) {
+        pthread_join(wth[i], NULL);
+        LT_EQ(atomic_load(&ww[i].done_count), 1);
+    }
+}
+
 int main(void)
 {
     LT_EQ(fake_engine_init(), 0);
@@ -601,5 +888,9 @@ int main(void)
     LT_RUN(robust_list_owner_died);
     LT_RUN(mutex_contention);
     LT_RUN(shared_futex_across_fork);
+    LT_RUN(private_wait_wake_race);
+    LT_RUN(private_timeout_precision);
+    LT_RUN(private_signal_and_task_wake_interrupt);
+    LT_RUN(private_requeue_and_wake_op_stress);
     return lt_finish();
 }
