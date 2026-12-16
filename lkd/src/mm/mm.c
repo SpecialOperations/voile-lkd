@@ -484,7 +484,8 @@ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end)
         int x = mm_host_protect(r.s, r.e - r.s, r.prot);
         if (x && !r.err) r.err = x;
     }
-    /* mprotect changes v->prot without the VMA write lock: this is where the change becomes visible */
+    /* mprotect updates v->prot under mm_wlock_same (which does not bump guard_gen): invalidate guarded-page
+     * load stubs now that host protections for [start, end) are refreshed. */
     mm_guard_gen_bump(mm, start, end);
     mm_watch_unlock();
     return r.err;

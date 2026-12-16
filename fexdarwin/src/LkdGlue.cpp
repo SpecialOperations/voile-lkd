@@ -223,7 +223,6 @@ void Kick(lkd_task* t) {
 // run-with-timeout.sh or by the first process of the family) and ends itself as soon as that process is gone. Guest
 // processes are host fork()s; without this, a run whose wrapper was killed leaves its processes running (2026-10-02: 332
 // leaked fexdarwin-run processes exhausted the kernel VM map entry zone and panicked the Mac).
-extern "C" uint64_t lkd_mm_vma_count(void);
 
 // Diagnostic host VM region walk (only used when FEXDARWIN_REGION_LOG=1).
 uint64_t CountHostRegions(uint64_t Limit) {
@@ -245,9 +244,19 @@ uint64_t CountHostRegions(uint64_t Limit) {
   return N;
 }
 
-// O(1) LKD VMA count used on the normal watchdog cadence to avoid walking Mach VM maps every 2s.
+// O(1) region count on the normal watchdog cadence: reads XNU's vm_map->hdr.nentries via TASK_VM_INFO
+// (~1 us, no map walk) so intra-VMA fragmentation and non-LKD host regions stay visible, combined with
+// lkd_mm_vma_count().
 uint64_t CountOwnRegions() {
-  return lkd_mm_vma_count();
+  task_vm_info_data_t Vi {};
+  mach_msg_type_number_t Cnt = TASK_VM_INFO_COUNT;
+  uint64_t HostN = 0;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&Vi), &Cnt) == KERN_SUCCESS &&
+      Vi.region_count > 0) {
+    HostN = static_cast<uint64_t>(Vi.region_count);
+  }
+  const uint64_t Vmas = lkd_mm_vma_count();
+  return HostN > Vmas ? HostN : Vmas;
 }
 
 // ---- thread dump (diagnostics) ----
@@ -386,14 +395,14 @@ void* SupervisorWatchThread(void*) {
     usleep(LogRegions ? 50 * 1000 : 500 * 1000);
     MaybeDumpThreads();
     if (LogRegions) {
-      const uint64_t Vmas = CountOwnRegions();
+      const uint64_t Vmas = lkd_mm_vma_count();
       const uint64_t N = CountHostRegions(MaxRegions + 1);
       char B[128];
       int L = snprintf(B, sizeof B, "[fexdarwin] pid %d: %llu VM regions (%llu LKD VMAs)\n", static_cast<int>(getpid()),
                        (unsigned long long)N, (unsigned long long)Vmas);
       ssize_t R = write(2, B, L);
       (void)R;
-      if (N > MaxRegions) {
+      if (N > MaxRegions || Vmas > MaxRegions) {
         static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: ending it to protect the kernel\n";
         ssize_t W = write(2, Msg, sizeof Msg - 1);
         (void)W;

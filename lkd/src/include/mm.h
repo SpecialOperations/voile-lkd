@@ -61,6 +61,8 @@ lkd_mm *lkd_mm_clone(lkd_mm *parent, uint64_t clone_flags);
 uint64_t lkd_mm_identity(const lkd_mm *mm);  /* unique per address space within the family (futex keys) */
 /* Exec: unmap everything except the window reservation, reset brk, VMA table empty. */
 void lkd_mm_reset_for_exec(lkd_mm *mm);
+/* Current live VMA count of this process's address space (0 when none). ANY, lock-free. */
+uint64_t lkd_mm_vma_count(void);
 
 /* ---- Mapping (used by the mmap syscalls and by the engine's ELF loader / exec) ------------------ */
 

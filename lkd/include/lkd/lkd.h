@@ -357,6 +357,9 @@ void lkd_trace_enable(int on);
 /* Number of times syscall nr hit the unimplemented path (-ENOSYS) since init. ANY, lock-free. */
 uint64_t lkd_enosys_count(unsigned nr);
 
+/* Current live VMA count in this host process's guest address space (0 when none). ANY, lock-free. */
+uint64_t lkd_mm_vma_count(void);
+
 #ifdef __cplusplus
 }
 #endif
