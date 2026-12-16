@@ -126,6 +126,24 @@ void LoadEnvFile(Args& A) {
   }
 }
 
+// Local Obelisk FX profile. The launcher writes this file for VR and
+// removes it on a desktop launch. Wine setup without a game stays stock.
+bool ObeliskVRLaunch() {
+  const char* Binds = getenv("FEXDARWIN_BIND");
+  if (!Binds) return false;
+  const std::string All = std::string(";") + Binds;
+  if (All.find(";/opt/game=") == std::string::npos) return false;
+  constexpr char Prefix[] = ";/home/user=";
+  size_t Start = All.find(Prefix);
+  if (Start == std::string::npos) return false;
+  Start += sizeof(Prefix) - 1;
+  const auto Home = All.substr(Start, All.find(';', Start) - Start);
+  std::ifstream Paths(Home + "/prefix/drive_c/users/crossover/AppData/Local/openvr/openvrpaths.vrpath");
+  char Header[1024];
+  Paths.read(Header, sizeof Header);
+  return std::string_view(Header, Paths.gcount()).find("questvrbridge") != std::string_view::npos;
+}
+
 uint64_t PushString(uint64_t& Cur, const std::string& S) {
   Cur -= S.size() + 1;
   memcpy(FEXCore::G2H(Cur), S.c_str(), S.size() + 1);
@@ -389,6 +407,21 @@ int main(int argc, char** argv) {
   FEXCore::Config::Load();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, Opt.SmcMode == "none" ? "0" : Opt.SmcMode == "mtrack" ? "1" : "2");
+  // Per-process override for local A/B runs. Explicit --fex-config wins.
+  const char* Profile = getenv("FEXDARWIN_VR_CACHE");
+  const bool VR = ObeliskVRLaunch();
+  if (!Profile) Profile = VR ? "l1" : "stock";
+  if (VR) {
+    bool Override = false;
+    for (const auto& E : A.Env) Override |= E.starts_with("NPT_FEX_VR=");
+    if (!Override) A.Env.emplace_back("NPT_FEX_VR=1");
+  }
+  const std::string_view Mode(Profile);
+  if (Mode == "l1" || Mode == "both")
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE, "0");
+  if (Mode == "l2" || Mode == "both")
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
+  if (Opt.Trace) fprintf(stderr, "[fexdarwin] local cache profile %s\n", Profile);
   {
     static const std::pair<const char*, FEXCore::Config::ConfigOption> Lookup[] = {
 #define OPT_BASE(type, group, enum, json, default) {#enum, FEXCore::Config::ConfigOption::CONFIG_##enum},
