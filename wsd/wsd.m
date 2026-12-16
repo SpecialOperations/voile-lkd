@@ -31,13 +31,158 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <stdatomic.h>
+#include <IOSurface/IOSurface.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
+#include <objc/message.h>
+#include <pthread.h>
 #include "wsd_protocol.h"
+
+
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 #define LOG(...) do { fprintf(stderr, "wsd: " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 static id<MTLDevice> g_dev;
+
+extern kern_return_t bootstrap_register2(mach_port_t bp, const char *service_name, mach_port_t sp, uint64_t flags);
+
+#define WSD_MACH_MSG_ID 0x57534450u /* 'WSDP' */
+#define WSD_MACH_KIND_IOSURFACE    1u
+#define WSD_MACH_KIND_SHARED_EVENT 2u
+#define WSD_MACH_STASH_CAP 256
+
+struct wsd_mach_wire_msg {
+  mach_msg_header_t hdr;
+  mach_msg_body_t body;
+  mach_msg_port_descriptor_t port_desc;
+  uint32_t kind;
+  uint32_t sender_pid;
+  uint64_t token;
+};
+
+struct wsd_mach_stash_entry {
+  uint64_t token;
+  uint32_t kind;
+  mach_port_t port;
+};
+
+static mach_port_t g_mach_recv_port = MACH_PORT_NULL;
+static char g_mach_service_name[56];
+static uint32_t g_mach_caps;
+static dispatch_queue_t g_mach_queue;
+static dispatch_source_t g_mach_src;
+static pthread_mutex_t g_mach_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct wsd_mach_stash_entry g_mach_stash[WSD_MACH_STASH_CAP];
+static size_t g_mach_stash_next;
+
+static void wsd_mach_dealloc_send(mach_port_t port) {
+  if (port == MACH_PORT_NULL || port == MACH_PORT_DEAD) return;
+  mach_port_urefs_t refs = 0;
+  if (mach_port_get_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS && refs > 0)
+    mach_port_deallocate(mach_task_self(), port);
+}
+
+static void wsd_mach_stash_put(uint64_t token, uint32_t kind, mach_port_t port) {
+  if (!token || port == MACH_PORT_NULL || port == MACH_PORT_DEAD) {
+    wsd_mach_dealloc_send(port);
+    return;
+  }
+  pthread_mutex_lock(&g_mach_lock);
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+        g_mach_stash[i].port != MACH_PORT_NULL) {
+      wsd_mach_dealloc_send(g_mach_stash[i].port);
+      g_mach_stash[i].port = port;
+      pthread_mutex_unlock(&g_mach_lock);
+      return;
+    }
+  }
+  size_t idx = g_mach_stash_next % WSD_MACH_STASH_CAP;
+  g_mach_stash_next++;
+  if (g_mach_stash[idx].port != MACH_PORT_NULL)
+    wsd_mach_dealloc_send(g_mach_stash[idx].port);
+  g_mach_stash[idx].token = token;
+  g_mach_stash[idx].kind = kind;
+  g_mach_stash[idx].port = port;
+  pthread_mutex_unlock(&g_mach_lock);
+}
+
+static mach_port_t wsd_mach_stash_pop(uint64_t token, uint32_t kind) {
+  if (!token) return MACH_PORT_NULL;
+  mach_port_t out = MACH_PORT_NULL;
+  pthread_mutex_lock(&g_mach_lock);
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+        g_mach_stash[i].port != MACH_PORT_NULL) {
+      out = g_mach_stash[i].port;
+      g_mach_stash[i].token = 0;
+      g_mach_stash[i].kind = 0;
+      g_mach_stash[i].port = MACH_PORT_NULL;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_mach_lock);
+  return out;
+}
+
+static void wsd_mach_init(void) {
+  if (g_mach_recv_port != MACH_PORT_NULL) return;
+  g_mach_caps = WSD_MACH_CAP_IOSURFACE;
+  if (g_dev && [g_dev respondsToSelector:NSSelectorFromString(@"newSharedEventWithMachPort:")])
+    g_mach_caps |= WSD_MACH_CAP_SHARED_EVENT;
+  if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_mach_recv_port) != KERN_SUCCESS) {
+    g_mach_recv_port = MACH_PORT_NULL;
+    return;
+  }
+  if (mach_port_insert_right(mach_task_self(), g_mach_recv_port, g_mach_recv_port,
+                             MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+    mach_port_mod_refs(mach_task_self(), g_mach_recv_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    g_mach_recv_port = MACH_PORT_NULL;
+    return;
+  }
+  snprintf(g_mach_service_name, sizeof(g_mach_service_name), "com.obelisk.wsd.mach.%d", (int)getpid());
+  kern_return_t kr = bootstrap_register2(bootstrap_port, g_mach_service_name, g_mach_recv_port, 0);
+  if (kr != KERN_SUCCESS) {
+    LOG("bootstrap_register2(%s) failed: 0x%x (Mach port fast path disabled)", g_mach_service_name, kr);
+    g_mach_service_name[0] = '\0';
+    mach_port_deallocate(mach_task_self(), g_mach_recv_port);
+    mach_port_mod_refs(mach_task_self(), g_mach_recv_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    g_mach_recv_port = MACH_PORT_NULL;
+    return;
+  }
+  g_mach_queue = dispatch_queue_create("wsd.mach.recv", DISPATCH_QUEUE_SERIAL);
+  g_mach_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, g_mach_recv_port, 0, g_mach_queue);
+  dispatch_source_set_event_handler(g_mach_src, ^{
+    for (;;) {
+      union {
+        struct wsd_mach_wire_msg msg;
+        uint8_t raw[1024];
+      } buf;
+      memset(&buf, 0, sizeof(buf));
+      mach_msg_return_t mr = mach_msg(&buf.msg.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+                                      sizeof(buf), g_mach_recv_port, 0, MACH_PORT_NULL);
+      if (mr == MACH_RCV_TIMED_OUT) break;
+      if (mr != KERN_SUCCESS) {
+        LOG("mach_msg recv error 0x%x", mr);
+        break;
+      }
+      if (buf.msg.hdr.msgh_id == WSD_MACH_MSG_ID &&
+          (buf.msg.hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
+          buf.msg.hdr.msgh_size >= sizeof(struct wsd_mach_wire_msg) &&
+          buf.msg.body.msgh_descriptor_count >= 1 &&
+          buf.msg.port_desc.type == MACH_MSG_PORT_DESCRIPTOR) {
+        wsd_mach_stash_put(buf.msg.token, buf.msg.kind, buf.msg.port_desc.name);
+      } else {
+        mach_msg_destroy(&buf.msg.hdr);
+      }
+    }
+  });
+  dispatch_resume(g_mach_src);
+  LOG("mach service registered: %s (caps=0x%x)", g_mach_service_name, g_mach_caps);
+}
+
 static id<MTLCommandQueue> g_queue;
 static id<MTLRenderPipelineState> g_pipe;
 static BOOL g_exit_on_disconnect;
@@ -109,8 +254,12 @@ static NSString *const kShader =
 @property BOOL detached; /* BUFFER_DETACH received: never redisplayed */
 @property uint8_t *cpu;   /* CPU view of the shared pixels (first pixel), for the latency probe */
 @property(strong) id<MTLTexture> texture;
+@property(nonatomic, assign) IOSurfaceRef surface;
 @end
 @implementation WsdBuffer
+- (void)dealloc {
+  if (_surface) { CFRelease(_surface); _surface = NULL; }
+}
 @end
 
 /* Input latency probe (test only, WSD_LATENCY_PROBE=1 or the first DEBUG_INPUT): a DEBUG_INPUT arms it; every overlay frame received after that
@@ -227,6 +376,8 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 @property BOOL redisplay;
 @property int redisplayTries;
 @property uint64_t pendingSerial, pendingClientNs, pendingReceivedNs;
+@property(strong) id<MTLSharedEvent> pendingWaitEvent, pendingSignalEvent;
+@property uint64_t pendingWaitValue, pendingSignalValue;
 @property uint32_t replaced, nPresented, nZero;
 /* present interval statistics (logged every 120 shown frames per plane) */
 @property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
@@ -637,6 +788,18 @@ static void vpio_slot_detach(struct wsd_vpio_slot *slots, int idx) {
  * input (2026-10-21: Rocket League reopened a stream every 0.45 s, and each frame was held 0.4 to 0.9 s), so a
  * stream's unit is made, started, stopped and disposed in order on this queue. */
 static dispatch_queue_t g_audio_queue;
+static dispatch_queue_t g_audio_clock_queue;
+
+#define OBELISK_VR_MIC_MAGIC 0x4D52564Fu
+#define OBELISK_VR_MIC_VERSION 1u
+#define OBELISK_VR_MIC_RING_FRAMES 4096u
+struct obelisk_vr_mic_shm {
+  uint32_t magic, version, rate, channels, ring_frames, producer_pid, active, reserved;
+  uint64_t write_frames, read_frames, heartbeat_ns, pad;
+  int16_t samples[OBELISK_VR_MIC_RING_FRAMES];
+};
+_Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRAMES * 2,
+               "obelisk_vr_mic_shm layout");
 
 @interface WsdAudio : NSObject
 @property uint32_t streamId;
@@ -648,6 +811,13 @@ static dispatch_queue_t g_audio_queue;
 @property BOOL vpio;
 @property BOOL vpioStarted;
 @property int vpioSlot;
+@property BOOL vrMic;
+@property int vrMicFd;
+@property struct obelisk_vr_mic_shm *vrMicShm;
+@property uint64_t vrMicReadPos;
+@property double vrMicPhase;
+@property uint32_t vrMicFormat;
+@property(strong) dispatch_source_t vrMicTimer;
 @end
 @implementation WsdAudio
 /* On g_audio_queue: attach an output stream to the shared VoiceProcessingIO hub (Bus 0 stereo AEC reference). */
@@ -766,8 +936,156 @@ static dispatch_queue_t g_audio_queue;
   if (e != noErr) [self teardown];
   return e;
 }
+- (void)closeVrMicShm {
+  if (self.vrMicTimer) {
+    dispatch_source_cancel(self.vrMicTimer);
+    self.vrMicTimer = nil;
+  }
+  if (self.vrMicShm) {
+    munmap(self.vrMicShm, sizeof(struct obelisk_vr_mic_shm));
+    self.vrMicShm = NULL;
+  }
+  if (self.vrMicFd >= 0) {
+    close(self.vrMicFd);
+    self.vrMicFd = -1;
+  }
+  self.vrMic = NO;
+}
+- (void)vrMicTick {
+  struct obelisk_vr_mic_shm *shm = self.vrMicShm;
+  struct wsd_audio_rt *rt = self.rt;
+  if (!shm || !rt) return;
+  if (atomic_load_explicit((_Atomic uint32_t *)&shm->magic, memory_order_relaxed) != OBELISK_VR_MIC_MAGIC ||
+      atomic_load_explicit((_Atomic uint32_t *)&shm->active, memory_order_acquire) == 0)
+    return;
+  uint64_t w = atomic_load_explicit((_Atomic uint64_t *)&shm->write_frames, memory_order_acquire);
+  if (w <= self.vrMicReadPos) return;
+  uint64_t avail = w - self.vrMicReadPos;
+  if (avail > OBELISK_VR_MIC_RING_FRAMES) {
+    self.vrMicReadPos = w - OBELISK_VR_MIC_RING_FRAMES;
+    avail = OBELISK_VR_MIC_RING_FRAMES;
+  }
+  if (!atomic_load_explicit(&rt->running, memory_order_acquire)) {
+    self.vrMicReadPos = w;
+    atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, w, memory_order_release);
+    return;
+  }
+  uint32_t inN = avail > 2048 ? 2048 : (uint32_t)avail;
+  int16_t inBuf[2048];
+  uint32_t r0 = (uint32_t)(self.vrMicReadPos % OBELISK_VR_MIC_RING_FRAMES);
+  uint32_t first = OBELISK_VR_MIC_RING_FRAMES - r0;
+  if (first > inN) first = inN;
+  memcpy(inBuf, (const void *)&shm->samples[r0], first * sizeof(int16_t));
+  if (inN > first)
+    memcpy(inBuf + first, (const void *)&shm->samples[0], (inN - first) * sizeof(int16_t));
+  self.vrMicReadPos += inN;
+  atomic_store_explicit((_Atomic uint64_t *)&shm->read_frames, self.vrMicReadPos, memory_order_release);
+
+  uint32_t outCap = (uint32_t)ceil((double)inN * (double)rt->rate / 48000.0) + 16;
+  if (outCap > 4096) outCap = 4096;
+  uint8_t outBuf[4096 * 8 * 4];
+  uint32_t outCount = 0;
+  if (rt->rate == 48000) {
+    outCount = inN < outCap ? inN : outCap;
+  } else {
+    double step = 48000.0 / (double)rt->rate;
+    double ph = self.vrMicPhase;
+    while (ph < (double)inN && outCount < outCap) {
+      outCount++;
+      ph += step;
+    }
+  }
+  double step = rt->rate == 48000 ? 1.0 : 48000.0 / (double)rt->rate;
+  double ph = self.vrMicPhase;
+  uint32_t ch = rt->channels;
+  uint32_t fmt = self.vrMicFormat;
+  uint32_t sampleBytes = rt->frame_bytes / ch;
+  for (uint32_t i = 0; i < outCount; i++) {
+    int32_t s16;
+    if (rt->rate == 48000) {
+      s16 = inBuf[i];
+    } else {
+      uint32_t idx = (uint32_t)ph;
+      if (idx >= inN) idx = inN - 1;
+      uint32_t nxt = idx + 1 < inN ? idx + 1 : idx;
+      double f = ph - (double)idx;
+      s16 = (int32_t)lrint((1.0 - f) * (double)inBuf[idx] + f * (double)inBuf[nxt]);
+      ph += step;
+    }
+    for (uint32_t c = 0; c < ch; c++) {
+      uint8_t *dst = outBuf + ((size_t)i * ch + c) * sampleBytes;
+      if (fmt == WSD_AUDIO_S16) {
+        int16_t v = (int16_t)s16;
+        memcpy(dst, &v, 2);
+      } else if (fmt == WSD_AUDIO_F32) {
+        float v = (float)s16 / 32768.0f;
+        memcpy(dst, &v, 4);
+      } else if (fmt == WSD_AUDIO_S32) {
+        int32_t v = s16 << 16;
+        memcpy(dst, &v, 4);
+      } else if (fmt == WSD_AUDIO_S24) {
+        int32_t v = s16 << 8;
+        dst[0] = (uint8_t)(v & 0xFF);
+        dst[1] = (uint8_t)((v >> 8) & 0xFF);
+        dst[2] = (uint8_t)((v >> 16) & 0xFF);
+      } else { /* WSD_AUDIO_U8 */
+        dst[0] = (uint8_t)((s16 >> 8) + 128);
+      }
+    }
+  }
+  self.vrMicPhase = rt->rate == 48000 ? 0.0 : (ph - (double)inN);
+  if (self.vrMicPhase < 0.0) self.vrMicPhase = 0.0;
+  if (outCount) audio_ring_push(rt, outBuf, outCount);
+}
+- (BOOL)trySetUpVrMicInput:(struct wsd_audio_open)o {
+  self.vrMicFd = -1;
+  if (getenv("WSD_DISABLE_VR_MIC_SHM")) return NO;
+  char shmPath[128];
+  snprintf(shmPath, sizeof(shmPath), "/tmp/obelisk-vr-mic-%u.shm", (unsigned)getuid());
+  int fd = open(shmPath, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return NO;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(struct obelisk_vr_mic_shm)) {
+    close(fd);
+    return NO;
+  }
+  void *p = mmap(NULL, sizeof(struct obelisk_vr_mic_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) {
+    close(fd);
+    return NO;
+  }
+  struct obelisk_vr_mic_shm *shm = p;
+  uint64_t hb = atomic_load_explicit((_Atomic uint64_t *)&shm->heartbeat_ns, memory_order_acquire);
+  uint64_t now = now_ns();
+  BOOL alive = shm->magic == OBELISK_VR_MIC_MAGIC &&
+               shm->version == OBELISK_VR_MIC_VERSION &&
+               shm->ring_frames == OBELISK_VR_MIC_RING_FRAMES &&
+               atomic_load_explicit((_Atomic uint32_t *)&shm->active, memory_order_acquire) != 0 &&
+               ((hb != 0 && now >= hb && (now - hb) < 500000000ULL) || (hb == 0 && shm->producer_pid > 0));
+  if (!alive) {
+    munmap(p, sizeof(struct obelisk_vr_mic_shm));
+    close(fd);
+    return NO;
+  }
+  self.vrMicFd = fd;
+  self.vrMicShm = shm;
+  self.vrMicReadPos = atomic_load_explicit((_Atomic uint64_t *)&shm->write_frames, memory_order_acquire);
+  self.vrMicPhase = 0.0;
+  self.vrMicFormat = o.format;
+  self.vrMic = YES;
+  __weak WsdAudio *wa = self;
+  self.vrMicTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_audio_clock_queue);
+  dispatch_source_set_timer(self.vrMicTimer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
+                            10 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(self.vrMicTimer, ^{ [wa vrMicTick]; });
+  dispatch_resume(self.vrMicTimer);
+  LOG("audio input stream %u: direct VR mic SHM active (%s, producer pid %u)",
+      self.streamId, shmPath, shm->producer_pid);
+  return YES;
+}
 /* On g_audio_queue: an AUHAL unit that captures the default input device in the client's rate. */
 - (OSStatus)setUpInput:(struct wsd_audio_open)o {
+  if ([self trySetUpVrMicInput:o]) return noErr;
   if (g_voice_processing && [self setUpVpioInput:o] == noErr) return noErr;
   AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple,
                                     0, 0};
@@ -836,6 +1154,7 @@ static dispatch_queue_t g_audio_queue;
 }
 /* On g_audio_queue. */
 - (OSStatus)startUnit {
+  if (self.vrMic) return noErr;
   if (self.vpio) {
     if (!g_vpio.unit) return noErr;
     if (!self.vpioStarted) {
@@ -853,6 +1172,7 @@ static dispatch_queue_t g_audio_queue;
 }
 /* On g_audio_queue. */
 - (void)stopUnit {
+  if (self.vrMic) return;
   if (self.vpio) {
     if (self.vpioStarted) {
       self.vpioStarted = NO;
@@ -864,6 +1184,7 @@ static dispatch_queue_t g_audio_queue;
 }
 /* On g_audio_queue. */
 - (void)teardown {
+  if (self.vrMic) [self closeVrMicShm];
   if (self.vpio) {
     vpio_slot_detach(self.input ? g_vpio.in_slots : g_vpio.out_slots, self.vpioSlot);
     self.vpioSlot = -1;
@@ -888,6 +1209,7 @@ static dispatch_queue_t g_audio_queue;
 /* The ring outlives the unit: the client holds the stream until it closes it, and each block queued on
  * g_audio_queue holds it until it ran, the teardown last. The clock holds a started stream until it is stopped. */
 - (void)dealloc {
+  [self closeVrMicShm];
   if (self.map) munmap(self.map, self.mapLen);
   if (self.rt) { free(self.rt->scratch); free(self.rt->out); }
   free(self.rt);
@@ -901,7 +1223,6 @@ static dispatch_queue_t g_audio_queue;
  * g_audio_queue behind the units of the streams before it, so that no stream was ever read again (2026-11-20: no
  * sound, and a match that never finishes loading). So while the device has not read a started stream for
  * `patience_ns`, this clock reads it instead, and what it reads is not heard. */
-static dispatch_queue_t g_audio_clock_queue;
 static dispatch_source_t g_audio_clock;         /* on g_audio_clock_queue, set while a stream is started */
 static NSMutableArray<WsdAudio *> *g_audio_run; /* on g_audio_clock_queue: the started output streams */
 
@@ -965,6 +1286,7 @@ static void audio_clock_leave(WsdAudio *a) {
 @property(strong) NSMutableDictionary<NSNumber *, WsdBuffer *> *buffers;
 @property(strong) NSMutableDictionary<NSNumber *, WsdAudio *> *audio;
 @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
+@property(strong) NSMutableDictionary<NSNumber *, id<MTLSharedEvent>> *events; /* WSD_EVENT_IMPORT */
 @property(strong) NSImage *appIconImage; /* last WSD_APP_ICON, applied once client owns a window */
 @property BOOL appIconApplied;
 @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
@@ -2076,18 +2398,25 @@ static CAMetalLayer *make_metal_layer(void) {
   id<CAMetalDrawable> d = [self.layer nextDrawable];
   if (!d) return; /* keep it pending */
 
+  id<MTLSharedEvent> waitEv = nil, sigEv = nil;
+  uint64_t waitVal = 0, sigVal = 0;
   if (presentHeldReal) {
     self.fgRealPending = NO;
   } else if (redisplay) {
     self.redisplay = NO;
   } else {
     self.pendingBuffer = nil;
+    waitEv = self.pendingWaitEvent; waitVal = self.pendingWaitValue;
+    sigEv = self.pendingSignalEvent; sigVal = self.pendingSignalValue;
+    self.pendingWaitEvent = nil; self.pendingSignalEvent = nil;
+    self.pendingWaitValue = 0; self.pendingSignalValue = 0;
     self.lastBuffer = b;
     self.redisplayTries = 0;
     self.overlayGone = NO;
   }
 
   id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+  if (waitEv) [cb encodeWaitForEvent:waitEv value:waitVal];
   id<MTLTexture> source = presentHeldReal ? (self.fgCurSlot == 0 ? self.fgHistory0 : self.fgHistory1) : b.texture;
   BOOL ranFrameGen = NO;
 
@@ -2234,6 +2563,7 @@ static CAMetalLayer *make_metal_layer(void) {
       if (b && !redisplay) [weakSelf sendEvent:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
     });
   }];
+  if (sigEv) [cb encodeSignalEvent:sigEv value:sigVal];
   [cb presentDrawable:d];
   /* The drawable does not keep its layer, which Metal's queue reads when it presents (the Metal HUD of the
    * performance sharing does): a plane removed meanwhile, as when a game recreates its swapchain, would free it first
@@ -2596,6 +2926,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     apply_cursor();
   }
   [self.cursors removeAllObjects];
+  [self.events removeAllObjects];
   if (self.displayAssertion) {
     IOPMAssertionRelease(self.displayAssertion);
     self.displayAssertion = kIOPMNullAssertionID;
@@ -2897,6 +3228,51 @@ static void maybe_apply_app_icon(WsdClient *client) {
       a->height, a->stride, a->format, len);
 }
 
+- (void)attachSurface:(const struct wsd_buffer_attach_surface *)a {
+  mach_port_t port = wsd_mach_stash_pop(a->mach_token, WSD_MACH_KIND_IOSURFACE);
+  MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
+                      : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
+                      : a->format == WSD_FMT_RGB10A2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatInvalid;
+  if (!a->buffer_id || self.buffers[@(a->buffer_id)] || self.buffers.count >= WSD_MAX_BUFFERS ||
+      pf == MTLPixelFormatInvalid || !a->width || !a->height || a->width > 16384 || a->height > 16384) {
+    wsd_mach_dealloc_send(port);
+    [self error:WSD_BUFFER_ATTACH_SURFACE code:-EINVAL];
+    return;
+  }
+  IOSurfaceRef surf = NULL;
+  if (port != MACH_PORT_NULL) {
+    surf = IOSurfaceLookupFromMachPort(port);
+    wsd_mach_dealloc_send(port);
+  }
+  if (!surf && a->iosurface_id) surf = IOSurfaceLookup(a->iosurface_id);
+  if (!surf) {
+    [self error:WSD_BUFFER_ATTACH_SURFACE code:-ENOENT];
+    return;
+  }
+  WsdBuffer *b = [WsdBuffer new];
+  b.bufferId = a->buffer_id;
+  b.width = a->width;
+  b.height = a->height;
+  b.stride = (uint32_t)IOSurfaceGetBytesPerRow(surf);
+  b.format = a->format;
+  b.surface = surf; /* owned (+1) */
+  if (!g_headless) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:a->width
+                                                                                 height:a->height mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    if (!tex) {
+      [self error:WSD_BUFFER_ATTACH_SURFACE code:-EIO];
+      return;
+    }
+    b.texture = tex;
+  }
+  self.buffers[@(a->buffer_id)] = b;
+  LOG("client %d: buffer %u %ux%u fmt %u attached via IOSurface (id=%u)", self.pid, a->buffer_id, a->width,
+      a->height, a->format, (unsigned)IOSurfaceGetID(surf));
+}
+
 - (void)debugInject:(WsdWindow *)w scenario:(uint32_t)sc {
   NSWindow *nw = w.window;
   WsdScale s = backing_scale_xy(nw);
@@ -2957,6 +3333,14 @@ static void maybe_apply_app_icon(WsdClient *client) {
     g_display = r;
     LOG("client %d hello version %u", self.pid, m->version);
     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:nil];
+    if (g_mach_service_name[0]) {
+      struct wsd_ev_mach_port mp;
+      memset(&mp, 0, sizeof(mp));
+      mp.server_pid = (uint32_t)getpid();
+      mp.flags = g_mach_caps;
+      snprintf(mp.service_name, sizeof(mp.service_name), "%s", g_mach_service_name);
+      [self send:WSD_EV_MACH_PORT payload:&mp len:sizeof(mp) extra:nil];
+    }
     push_clipboard_to_client(self);
     break;
   }
@@ -3054,6 +3438,37 @@ static void maybe_apply_app_icon(WsdClient *client) {
   case WSD_BUFFER_ATTACH: {
     NEED(wsd_buffer_attach);
     [self attachBuffer:m];
+    break;
+  }
+  case WSD_BUFFER_ATTACH_SURFACE: {
+    NEED(wsd_buffer_attach_surface);
+    [self attachSurface:m];
+    break;
+  }
+  case WSD_EVENT_IMPORT: {
+    NEED(wsd_event_import);
+    mach_port_t port = wsd_mach_stash_pop(m->mach_token, WSD_MACH_KIND_SHARED_EVENT);
+    if (!m->event_id || self.events[@(m->event_id)] || port == MACH_PORT_NULL) {
+      wsd_mach_dealloc_send(port);
+      [self error:type code:port == MACH_PORT_NULL ? -ENOENT : -EINVAL];
+      break;
+    }
+    SEL sel = NSSelectorFromString(@"newSharedEventWithMachPort:");
+    if (!g_dev || ![g_dev respondsToSelector:sel]) {
+      wsd_mach_dealloc_send(port);
+      [self error:type code:-ENOTSUP];
+      break;
+    }
+    id<MTLSharedEvent> ev = ((id<MTLSharedEvent> (*)(id, SEL, mach_port_t))objc_msgSend)(g_dev, sel, port);
+    wsd_mach_dealloc_send(port);
+    if (!ev) { [self error:type code:-EIO]; break; }
+    self.events[@(m->event_id)] = ev;
+    break;
+  }
+  case WSD_EVENT_DESTROY: {
+    NEED(wsd_event_destroy);
+    if (!self.events[@(m->event_id)]) { [self error:type code:-ENOENT]; break; }
+    [self.events removeObjectForKey:@(m->event_id)];
     break;
   }
   case WSD_AUDIO_OPEN:
@@ -3257,8 +3672,54 @@ static void maybe_apply_app_icon(WsdClient *client) {
     }
     probe_frame(b, m->present.client_time_ns, rx);
     o.pendingBuffer = b;
+    o.pendingWaitEvent = nil;
+    o.pendingSignalEvent = nil;
+    o.pendingWaitValue = 0;
+    o.pendingSignalValue = 0;
     o.pendingSerial = m->present.serial;
     o.pendingClientNs = m->present.client_time_ns;
+    o.pendingReceivedNs = rx;
+    break;
+  }
+  case WSD_PRESENT_REGION2: {
+    NEED(wsd_present_region2);
+    uint64_t rx = now_ns();
+    WsdWindow *w = [self win:m->region.present.window_id req:type];
+    if (!w) break;
+    if (!m->region.width || !m->region.height) { [w removeOverlay]; break; }
+    WsdBuffer *b = self.buffers[@(m->region.present.buffer_id)];
+    if (!b) { [self error:type code:-ENOENT]; break; }
+    id<MTLSharedEvent> waitEv = m->wait_event_id ? self.events[@(m->wait_event_id)] : nil;
+    id<MTLSharedEvent> sigEv = m->signal_event_id ? self.events[@(m->signal_event_id)] : nil;
+    if ((m->wait_event_id && !waitEv) || (m->signal_event_id && !sigEv)) {
+      [self error:type code:-ENOENT];
+      break;
+    }
+    if (g_headless) {
+      struct wsd_ev_presented ev = {w.windowId, b.bufferId, m->region.present.serial, m->region.present.client_time_ns,
+                                    rx, rx, rx, 0, 0};
+      w.lastBuffer = b;
+      w.nPresented++;
+      [w frameShownAt:rx];
+      [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      [w releaseBuffer:b serial:m->region.present.serial shown:YES];
+      if (sigEv) sigEv.signaledValue = m->signal_value;
+      break;
+    }
+    WsdWindow *o = [w overlayAt:NSMakeRect(m->region.x, m->region.y, m->region.width, m->region.height)];
+    maybe_apply_app_icon(self);
+    if (o.pendingBuffer) {
+      [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
+      o.replaced++;
+    }
+    probe_frame(b, m->region.present.client_time_ns, rx);
+    o.pendingBuffer = b;
+    o.pendingWaitEvent = waitEv;
+    o.pendingWaitValue = m->wait_value;
+    o.pendingSignalEvent = sigEv;
+    o.pendingSignalValue = m->signal_value;
+    o.pendingSerial = m->region.present.serial;
+    o.pendingClientNs = m->region.present.client_time_ns;
     o.pendingReceivedNs = rx;
     break;
   }
@@ -3737,6 +4198,7 @@ static void accept_one(int ls) {
   c.windows = [NSMutableDictionary dictionary]; c.buffers = [NSMutableDictionary dictionary];
   c.audio = [NSMutableDictionary dictionary];
   c.cursors = [NSMutableDictionary dictionary];
+  c.events = [NSMutableDictionary dictionary];
   c.readSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
   __weak WsdClient *wc = c;
   dispatch_source_set_event_handler(c.readSrc, ^{ [wc readable]; });
@@ -3918,6 +4380,7 @@ int main(int argc, char **argv) {
       screens_changed();
     }];
 
+    wsd_mach_init();
     static dispatch_source_t acc;
     acc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)ls, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(acc, ^{ accept_one(ls); });
