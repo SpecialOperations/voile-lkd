@@ -44,6 +44,7 @@ LKD_SYSCALL(dup3)
 struct side { const lkd_fdobj *o; int32_t owner; int32_t owner_type; int32_t sig; uint64_t hint; struct side *next; };
 static struct side *g_side;
 static pthread_mutex_t g_side_lock = PTHREAD_MUTEX_INITIALIZER; /* leaf */
+static _Atomic uint32_t g_side_count;
 
 static struct side *side_get(const lkd_fdobj *o, int create)
 {
@@ -55,15 +56,23 @@ static struct side *side_get(const lkd_fdobj *o, int create)
     s->o = o;
     s->next = g_side;
     g_side = s;
+    atomic_fetch_add_explicit(&g_side_count, 1, memory_order_relaxed);
     return s;
 }
 
 /* Called by lkd_fdobj_put when the object dies, so a new object at the same address starts clean. */
 void fs_side_forget(const lkd_fdobj *o)
 {
+    if (atomic_load_explicit(&g_side_count, memory_order_relaxed) == 0) return;
     pthread_mutex_lock(&g_side_lock);
     for (struct side **pp = &g_side; *pp; pp = &(*pp)->next)
-        if ((*pp)->o == o) { struct side *d = *pp; *pp = d->next; free(d); break; }
+        if ((*pp)->o == o) {
+            struct side *d = *pp;
+            *pp = d->next;
+            free(d);
+            atomic_fetch_sub_explicit(&g_side_count, 1, memory_order_relaxed);
+            break;
+        }
     pthread_mutex_unlock(&g_side_lock);
 }
 

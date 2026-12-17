@@ -50,7 +50,10 @@ int net_obj_waitsrc(lkd_fdobj *o, uint32_t want, int *hfd, short *hev)
 
 uint32_t net_obj_revents(lkd_fdobj *o, uint32_t want, short hrev, int have_hrev)
 {
-    if (o->ops && o->ops->poll) return o->ops->poll(o, want | NET_POLL_ALWAYS);
+    if (o->ops) {
+        if (have_hrev && o->ops->poll_hrev) return o->ops->poll_hrev(o, want | NET_POLL_ALWAYS, hrev);
+        if (o->ops->poll) return o->ops->poll(o, want | NET_POLL_ALWAYS);
+    }
     if (o->host_fd < 0) return DEFAULT_POLLMASK;
     if (!have_hrev) {
         int hfd;
@@ -266,7 +269,8 @@ static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadli
             if (!pe[i].o) r = LX_POLLNVAL;
             else {
                 short h = pe[i].widx >= 0 ? hp[pe[i].widx].revents : 0;
-                r = net_obj_revents(pe[i].o, pe[i].mask, h, pe[i].widx >= 0) & pe[i].mask;
+                int have_h = pe[i].widx >= 0 && hp[pe[i].widx].events != 0;
+                r = net_obj_revents(pe[i].o, pe[i].mask, h, have_h) & pe[i].mask;
             }
             pfd[i].revents = (int16_t)r;
             if (r) count++;
@@ -434,7 +438,8 @@ static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64
             uint64_t bit = 1ull << (fd % 64);
             int w = fd / 64;
             short h = pe[fd].widx >= 0 ? hp[pe[fd].widx].revents : 0;
-            uint32_t r = net_obj_revents(pe[fd].o, pe[fd].mask, h, pe[fd].widx >= 0);
+            int have_h = pe[fd].widx >= 0 && hp[pe[fd].widx].events != 0;
+            uint32_t r = net_obj_revents(pe[fd].o, pe[fd].mask, h, have_h);
             /* fs/select.c POLLIN_SET, POLLOUT_SET, POLLEX_SET */
             if ((in[w] & bit) && (r & (LX_POLLRDNORM | LX_POLLRDBAND | LX_POLLIN | LX_POLLHUP | LX_POLLERR))) { rin[w] |= bit; count++; }
             if ((out[w] & bit) && (r & (LX_POLLWRBAND | LX_POLLWRNORM | LX_POLLOUT | LX_POLLERR))) { rout[w] |= bit; count++; }

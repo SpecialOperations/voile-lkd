@@ -51,6 +51,7 @@ struct net_sock {
     _Atomic int shut_rd, shut_wr;   /* shutdowns done through this description */
     _Atomic int listening;
     _Atomic int connecting;         /* nonblocking connect in progress */
+    _Atomic int ever_connected;     /* set once connected (socketpair/accept/connect) */
     _Atomic int passcred;           /* SO_PASSCRED: recvmsg adds SCM_CREDENTIALS of the peer (real peer state) */
     _Atomic int pending_err;        /* SO_ERROR consumed by poll, handed to the next SO_ERROR/connect */
     _Atomic int recverr;            /* IP_RECVERR (1), IPV6_RECVERR (2): errors are also queued (wine-4) */

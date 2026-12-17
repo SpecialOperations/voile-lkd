@@ -2192,8 +2192,6 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   } else {
     BOOL changed = self.directScanout;
     self.directScanout = NO;
-    self.layer.maximumDrawableCount = 3;
-    self.layer.displaySyncEnabled = YES;
     if (o && o.overlaySublayer) {
       if (o.layer != o.overlaySublayer || !o.overlaySublayer.superlayer) {
         [CATransaction begin];
@@ -2205,6 +2203,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       }
     }
     if (changed) {
+      self.layer.maximumDrawableCount = 3;
+      self.layer.displaySyncEnabled = YES;
       self.redisplay = YES;
       LOG("window %u: direct-to-display OFF (overlay sublayer)", self.windowId);
     }

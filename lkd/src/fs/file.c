@@ -542,17 +542,23 @@ static int64_t stream_ioctl(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t ar
     return -LX_ENOTTY;
 }
 
+static uint32_t stream_poll_hrev(lkd_fdobj *o, uint32_t want, short hrev)
+{
+    (void)o;
+    uint32_t ev = 0;
+    if (hrev & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
+    if (hrev & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
+    if (hrev & POLLHUP) ev |= LX_POLLHUP;
+    if (hrev & POLLERR) ev |= LX_POLLERR;
+    if (hrev & POLLNVAL) ev |= LX_POLLNVAL;
+    return ev & (want | LX_POLLHUP | LX_POLLERR | LX_POLLNVAL);
+}
+
 static uint32_t stream_poll(lkd_fdobj *o, uint32_t want)
 {
     struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT };
     if (poll(&p, 1, 0) < 0) return 0;
-    uint32_t ev = 0;
-    if (p.revents & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
-    if (p.revents & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
-    if (p.revents & POLLHUP) ev |= LX_POLLHUP;
-    if (p.revents & POLLERR) ev |= LX_POLLERR;
-    if (p.revents & POLLNVAL) ev |= LX_POLLNVAL;
-    return ev & (want | LX_POLLHUP | LX_POLLERR | LX_POLLNVAL);
+    return stream_poll_hrev(o, want, p.revents);
 }
 
 static int stream_describe(lkd_fdobj *o, char *buf, size_t cap)
@@ -574,7 +580,7 @@ static int stream_fsync(lkd_task *t, lkd_fdobj *o, int datasync)
 
 const lkd_fd_ops fs_stream_ops = {
     .name = "stream", .read = stream_read, .write = stream_write, .ioctl = stream_ioctl, .poll = stream_poll,
-    .fstat = file_fstat, .fsync = stream_fsync, .describe = stream_describe, .release = file_release,
+    .poll_hrev = stream_poll_hrev, .fstat = file_fstat, .fsync = stream_fsync, .describe = stream_describe, .release = file_release,
 };
 
 /* ---- Construction ------------------------------------------------------------------------------ */

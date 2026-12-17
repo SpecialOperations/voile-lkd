@@ -27,6 +27,7 @@ uint64_t lkd_guest_base;
 #endif
 
 extern int lkd_uc_copy(void *dst, const void *src, size_t n);
+extern int64_t lkd_uc_strncpy(char *dst, const void *src, size_t n);
 extern const char lkd_uc_copy_begin[], lkd_uc_copy_end[];
 extern int lkd_uc_cas32(uint32_t *p, uint32_t *expected, uint32_t desired);
 
@@ -69,6 +70,51 @@ __asm__(
     "2:  clrex\n"
     "    str w4, [x1]\n"
     "    mov x0, #1\n"
+    "    ret\n"
+    /* int64_t lkd_uc_strncpy(char *dst, const void *src, size_t n): copies up to n bytes stopping on
+     * NUL. Returns string length (< n) if NUL was found, n if n bytes copied without NUL, or -1 on
+     * fault. A leaf that never touches LR, inside the recoverable range. */
+    ".p2align 2\n"
+    ".globl _lkd_uc_strncpy\n"
+    "_lkd_uc_strncpy:\n"
+    "    mov x5, x0\n"
+    "    cbz x2, 9f\n"
+    "    tst x1, #7\n"
+    "    b.eq 2f\n"
+    "1:  ldrb w3, [x1], #1\n"
+    "    strb w3, [x0], #1\n"
+    "    cbz w3, 8f\n"
+    "    subs x2, x2, #1\n"
+    "    b.eq 9f\n"
+    "    tst x1, #7\n"
+    "    b.ne 1b\n"
+    "2:  cmp x2, #8\n"
+    "    b.lo 4f\n"
+    "    mov x6, #0x0101\n"
+    "    movk x6, #0x0101, lsl #16\n"
+    "    movk x6, #0x0101, lsl #32\n"
+    "    movk x6, #0x0101, lsl #48\n"
+    "    lsl x7, x6, #7\n"
+    "3:  ldr x3, [x1]\n"
+    "    sub x4, x3, x6\n"
+    "    bic x4, x4, x3\n"
+    "    tst x4, x7\n"
+    "    b.ne 4f\n"
+    "    str x3, [x0], #8\n"
+    "    add x1, x1, #8\n"
+    "    sub x2, x2, #8\n"
+    "    cmp x2, #8\n"
+    "    b.hs 3b\n"
+    "    cbz x2, 9f\n"
+    "4:  ldrb w3, [x1], #1\n"
+    "    strb w3, [x0], #1\n"
+    "    cbz w3, 8f\n"
+    "    subs x2, x2, #1\n"
+    "    b.ne 4b\n"
+    "9:  sub x0, x0, x5\n"
+    "    ret\n"
+    "8:  sub x0, x0, x5\n"
+    "    sub x0, x0, #1\n"
     "    ret\n"
     "_lkd_uc_copy_end:\n"
 );
@@ -202,9 +248,9 @@ int64_t lkd_user_strn(uint64_t gva, char *dst, size_t max)
         if (chunk > max - copied) chunk = max - copied;
         int r = check_range(a, chunk, 0);
         if (r) return r;
-        if (lkd_uc_copy(dst + copied, lkd_g2h(a), chunk)) return -LX_EFAULT;
-        const char *nul = memchr(dst + copied, 0, chunk);
-        if (nul) return (int64_t)(copied + (size_t)(nul - (dst + copied)));
+        int64_t n = lkd_uc_strncpy(dst + copied, lkd_g2h(a), chunk);
+        if (n < 0) return -LX_EFAULT;
+        if ((size_t)n < chunk) return (int64_t)(copied + (size_t)n);
         copied += chunk;
     }
     dst[max - 1] = 0;

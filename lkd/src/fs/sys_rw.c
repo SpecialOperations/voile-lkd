@@ -127,6 +127,7 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
     lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
     if (!o) return -LX_EBADF;
     int64_t ret = 0;
+    struct lx_iovec stack_iov[16];
     struct lx_iovec *iov = NULL;
     int64_t off = offp ? *offp : 0;
     int have_off = offp != NULL;
@@ -134,7 +135,7 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
     if (have_off && !seekable(o)) { ret = -LX_ESPIPE; goto out; }
     if (have_off && off < 0) { ret = -LX_EINVAL; goto out; }
     if (iovcnt == 0) goto out;
-    iov = malloc((size_t)iovcnt * sizeof *iov);
+    iov = iovcnt <= 16 ? stack_iov : malloc((size_t)iovcnt * sizeof *iov);
     if (!iov) { ret = -LX_ENOMEM; goto out; }
     if (lkd_user_read(iov_gva, iov, (size_t)iovcnt * sizeof *iov) < 0) { ret = -LX_EFAULT; goto out; }
     uint64_t total = 0;
@@ -190,7 +191,7 @@ sync:
         if (s < 0 && s != -LX_EINVAL) ret = s;
     }
 out:
-    free(iov);
+    if (iov && iov != stack_iov) free(iov);
     lkd_fdobj_put(o);
     return ret;
 }

@@ -49,14 +49,10 @@ int net_sock_wait(lkd_task *t, lkd_fdobj *o, short hev, int nonblock, int64_t ti
  * stream socket reports nothing, while tcp_poll/unix_poll report HUP only when both directions are shut
  * (sk_shutdown == SHUTDOWN_MASK) or the socket is closed, RDHUP when the receive side is shut, OUT when
  * the send side is shut, ERR while sk_err is set. */
-static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
+static uint32_t sock_translate_hrev(lkd_fdobj *o, short h)
 {
     struct net_sock *sk = o->priv;
     int hfd = o->host_fd;
-    struct pollfd p = { .fd = hfd, .events = POLLIN | POLLOUT, .revents = 0 };
-    if (want & LX_POLLPRI) p.events |= POLLPRI;
-    if (poll(&p, 1, 0) < 0) return LX_POLLERR;
-    short h = p.revents;
     if (!is_stream(sk)) {
         uint32_t r = net_host_revents_to_lx(h & ~POLLHUP);
         if (atomic_load(&sk->pending_err) || atomic_load(&sk->errq_errno)) r |= LX_POLLERR;
@@ -75,6 +71,8 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
             socklen_t l = sizeof e;
             if (getsockopt(hfd, SOL_SOCKET, SO_ERROR, &e, &l) == 0 && e)
                 atomic_store(&sk->pending_err, err = lkd_errno_from_darwin(e));
+            else if (!(h & POLLHUP))
+                atomic_store_explicit(&sk->ever_connected, 1, memory_order_relaxed);
         }
     }
     if (h & POLLIN) r |= LX_POLLIN | LX_POLLRDNORM;
@@ -104,8 +102,10 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
     } else if (!(h & (POLLIN | POLLOUT))) {
         /* nothing reported: a stream socket that is neither connected nor connecting is TCP_CLOSE:
          * tcp_poll and unix_poll report EPOLLHUP and EPOLLOUT */
-        ssize_t s = send(hfd, "", 0, MSG_DONTWAIT);
-        if (s < 0 && errno == ENOTCONN) return LX_POLLOUT | LX_POLLWRNORM | LX_POLLHUP;
+        if (!atomic_load_explicit(&sk->ever_connected, memory_order_relaxed)) {
+            ssize_t s = send(hfd, "", 0, MSG_DONTWAIT);
+            if (s < 0 && errno == ENOTCONN) return LX_POLLOUT | LX_POLLWRNORM | LX_POLLHUP;
+        }
     }
     if (atomic_load(&sk->shut_rd)) rcv_shut = 1;
     if (atomic_load(&sk->shut_wr)) snd_shut = 1;
@@ -114,6 +114,24 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
     if (rcv_shut && snd_shut) r |= LX_POLLHUP;
     if (err) r |= LX_POLLERR;
     return r;
+}
+
+static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
+{
+    struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT, .revents = 0 };
+    if (want & LX_POLLPRI) p.events |= POLLPRI;
+    if (poll(&p, 1, 0) < 0) return LX_POLLERR;
+    return sock_translate_hrev(o, p.revents);
+}
+
+static uint32_t sock_poll_hrev(lkd_fdobj *o, uint32_t want, short hrev)
+{
+    struct net_sock *sk = o->priv;
+    if (!is_stream(sk) || atomic_load(&sk->listening) ||
+        (!atomic_load(&sk->connecting) &&
+         ((hrev & (POLLIN | POLLOUT | POLLHUP | POLLERR)) || atomic_load_explicit(&sk->ever_connected, memory_order_relaxed))))
+        return sock_translate_hrev(o, hrev);
+    return sock_poll(o, want);
 }
 
 static int64_t sock_read(lkd_task *t, lkd_fdobj *o, uint64_t gva, uint64_t count, const int64_t *off)
@@ -210,6 +228,7 @@ const lkd_fd_ops net_sock_ops = {
     .ioctl = sock_ioctl,
     .fcntl = sock_fcntl,
     .poll = sock_poll,
+    .poll_hrev = sock_poll_hrev,
     .fstat = sock_fstat,
     .describe = sock_describe,
     .release = sock_release,
@@ -322,6 +341,8 @@ LKD_SYSCALL(socketpair)
     lkd_fdobj *a = NULL, *b = NULL;
     if ((e = net_sock_wrap(sv[0], domain, base, protocol, type & LX_SOCK_NONBLOCK, 1, &a))) { close(sv[0]); close(sv[1]); return e; }
     if ((e = net_sock_wrap(sv[1], domain, base, protocol, type & LX_SOCK_NONBLOCK, 1, &b))) { lkd_fdobj_put(a); close(sv[1]); return e; }
+    atomic_store_explicit(&net_sk(a)->ever_connected, 1, memory_order_relaxed);
+    atomic_store_explicit(&net_sk(b)->ever_connected, 1, memory_order_relaxed);
     int fa = net_install(t, a, cloexec);
     if (fa < 0) { lkd_fdobj_put(b); return fa; }
     int fb = net_install(t, b, cloexec);
@@ -480,6 +501,7 @@ static int64_t do_accept(lkd_task *t, int fd, uint64_t addr, uint64_t alen, int 
     e = net_sock_wrap(nfd, sk->domain, sk->type, sk->protocol, flags & LX_SOCK_NONBLOCK, 1, &n);
     if (e) { close(nfd); r = e; goto out; }
     struct net_sock *nsk = n->priv;                         /* the clone keeps the listener's IP settings */
+    atomic_store_explicit(&nsk->ever_connected, 1, memory_order_relaxed);
     nsk->pmtudisc = atomic_load(&sk->pmtudisc);
     nsk->pmtudisc6 = atomic_load(&sk->pmtudisc6);
     nsk->dontfrag6 = atomic_load(&sk->dontfrag6);
@@ -533,6 +555,7 @@ static int64_t sock_connect(lkd_task *t, lkd_fdobj *o, uint64_t addr, uint32_t a
     int64_t ret = 0;
     if (c == 0) {
         atomic_store(&sk->connecting, 0);
+        atomic_store_explicit(&sk->ever_connected, 1, memory_order_relaxed);
     } else if (errno == EINPROGRESS || errno == EALREADY || (errno == EAGAIN && sk->domain == LX_AF_UNIX)) {
         int was = atomic_exchange(&sk->connecting, 1);
         if (nonblocking(o)) {
@@ -557,6 +580,7 @@ static int64_t sock_connect(lkd_task *t, lkd_fdobj *o, uint64_t addr, uint32_t a
         int e = 0;
         socklen_t l = sizeof e;
         if (getsockopt(o->host_fd, SOL_SOCKET, SO_ERROR, &e, &l) == 0 && e) ret = -(int64_t)lkd_errno_from_darwin(e);
+        else atomic_store_explicit(&sk->ever_connected, 1, memory_order_relaxed);
     } else if (errno == ENOTSOCK && sk->domain == LX_AF_UNIX) {
         ret = -LX_ECONNREFUSED;                 /* unix_find_bsd: the inode is not a socket */
     } else {

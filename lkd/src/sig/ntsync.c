@@ -136,11 +136,24 @@ struct nt_shm {
 struct nt_file { uint32_t slot, gen; pid_t pid; int anchor; struct nt_file *prev, *next; };
 
 static struct nt_shm *g_nt;
+static _Atomic int32_t g_nt_pid;
 /* The descriptors of this host process, released at its exit (sig_ntsync_host_exit). */
 static pthread_mutex_t g_files_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct nt_file *g_files;
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static const lkd_fd_ops g_dev_ops, g_obj_ops;
+
+static void nt_atfork_child(void) { atomic_store_explicit(&g_nt_pid, 0, memory_order_relaxed); }
+
+static inline int32_t nt_mypid(void)
+{
+    int32_t p = atomic_load_explicit(&g_nt_pid, memory_order_relaxed);
+    if (__builtin_expect(!p, 0)) {
+        p = (int32_t)getpid();
+        atomic_store_explicit(&g_nt_pid, p, memory_order_relaxed);
+    }
+    return p;
+}
 
 /* ---- the shared file ---------------------------------------------------------------------------- */
 
@@ -149,6 +162,11 @@ static struct nt_shm *nt_map(void)
     struct nt_shm *m = __atomic_load_n(&g_nt, __ATOMIC_ACQUIRE);
     if (m) return m;
     pthread_mutex_lock(&g_map_lock);
+    static int atfork_done;
+    if (!atfork_done) {
+        pthread_atfork(NULL, NULL, nt_atfork_child);
+        atfork_done = 1;
+    }
     if (!g_nt) {
         const char *d = lkd_famsvc_dir();
         char path[1024];
@@ -590,7 +608,7 @@ static void reap_dead_pid(int32_t dead_pid)
 /* Scan for dead waiters across the table when waiter_alloc_locked() runs out of slots (ZERO locks held). */
 static void reap_dead_waiters_unlocked(void)
 {
-    int32_t me = (int32_t)getpid();
+    int32_t me = nt_mypid();
     for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
         meta_lock();
         struct nt_waiter *w = waiter(wi);
@@ -603,7 +621,7 @@ static void reap_dead_waiters_unlocked(void)
 }
 
 /* Wake WAIT_ALL waiters referencing `s` when all their objects are signaled (caller holds all needed buckets). */
-static void wake_all_on_obj(uint32_t s)
+static void wake_all_on_obj(uint32_t s, uint32_t *wake_slots, int *nwake)
 {
     struct nt_obj *o = obj(s);
     for (uint32_t lid = o->wait_head; lid && o->nwait_all;) {
@@ -631,7 +649,10 @@ static void wake_all_on_obj(uint32_t s)
                     acquire(obj(w->obj[i]), w->owner, &err);
                 w->index = 0;
                 w->err = err;
-                sig_shared_sleeper_wake(w->sleeper);
+                if (sig_shared_sleeper_mark(w->sleeper)) {
+                    if (*nwake < 64) wake_slots[(*nwake)++] = w->sleeper;
+                    else sig_shared_sleeper_kick(w->sleeper);
+                }
             }
         }
         for (uint32_t j = 0; j < n_entered; j++)
@@ -641,7 +662,7 @@ static void wake_all_on_obj(uint32_t s)
 }
 
 /* Wake WAIT_ANY / alert waiters on `o`. Caller holds bucket(s) and ev_slow_enter(o). */
-static void wake_any_on_obj(uint32_t s)
+static void wake_any_on_obj(uint32_t s, uint32_t *wake_slots, int *nwake)
 {
     struct nt_obj *o = obj(s);
     uint32_t t = atomic_load_explicit(&o->type, memory_order_relaxed);
@@ -664,7 +685,10 @@ static void wake_any_on_obj(uint32_t s)
             acquire(o, w->owner, &err);
             w->index = (l->flags & NT_WLINK_ALL) ? w->count : l->pos;
             w->err = err;
-            sig_shared_sleeper_wake(w->sleeper);
+            if (sig_shared_sleeper_mark(w->sleeper)) {
+                if (*nwake < 64) wake_slots[(*nwake)++] = w->sleeper;
+                else sig_shared_sleeper_kick(w->sleeper);
+            }
         }
         lid = next_lid;
     }
@@ -698,7 +722,7 @@ static lkd_fdobj *file_new(uint32_t slot, uint32_t gen, uint64_t ino, int anchor
     if (!f) return NULL;
     f->slot = slot;
     f->gen = gen;
-    f->pid = getpid();
+    f->pid = nt_mypid();
     f->anchor = anchor;
     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_DEV, dev ? &g_dev_ops : &g_obj_ops, -1, LX_O_RDWR, f);
     if (!o) { free(f); return NULL; }
@@ -738,7 +762,7 @@ static void nt_release(lkd_fdobj *o)
     if (f->prev) f->prev->next = f->next;
     else if (g_files == f) g_files = f->next;
     if (f->next) f->next->prev = f->prev;
-    if (f->pid == getpid() && nt_map()) {
+    if (f->pid == nt_mypid() && nt_map()) {
         if (o->ops == &g_dev_ops) {
             meta_lock();
             if (f->slot && f->slot <= NT_OBJS &&
@@ -1004,7 +1028,7 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
             w->count = a.count;
             w->alert = alert;
             w->owner = a.owner;
-            w->pid = (int32_t)getpid();
+            w->pid = nt_mypid();
             w->sleeper = sig_shared_sleeper_index(sl);
             for (uint32_t i = 0; i < a.count; i++) w->obj[i] = s[i];
             for (uint32_t k = 0; k < nu; k++) {
@@ -1143,8 +1167,10 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
 
     int32_t verified_pids[NT_WAITERS];
     int nverified = 0;
-    int32_t me = (int32_t)getpid();
+    int32_t me = nt_mypid();
     int64_t ret = 0;
+    uint32_t wake_slots[64];
+    int nwake = 0;
 
     for (int tries = 0;; tries++) {
         buckets_lock(held_b, nheld);
@@ -1210,8 +1236,8 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
             nout = 1;
             o->a += v[0];
             if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot);
-                wake_any_on_obj(f->slot);
+                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
+                wake_any_on_obj(f->slot, wake_slots, &nwake);
             }
             break;
         case NTSYNC_IOC_MUTEX_UNLOCK:
@@ -1221,8 +1247,8 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
             nout = 2;
             if (!--o->b) o->a = 0;
             if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot);
-                wake_any_on_obj(f->slot);
+                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
+                wake_any_on_obj(f->slot, wake_slots, &nwake);
             }
             break;
         case NTSYNC_IOC_MUTEX_KILL:
@@ -1231,8 +1257,8 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
             o->a = 0;
             o->b = 0;
             if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot);
-                wake_any_on_obj(f->slot);
+                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
+                wake_any_on_obj(f->slot, wake_slots, &nwake);
             }
             break;
         case NTSYNC_IOC_EVENT_SET:
@@ -1242,8 +1268,8 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
             nout = 1;
             o->b = cmd != NTSYNC_IOC_EVENT_RESET;
             if (o->b && o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot);
-                wake_any_on_obj(f->slot);
+                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
+                wake_any_on_obj(f->slot, wake_slots, &nwake);
             }
             if (cmd == NTSYNC_IOC_EVENT_PULSE) o->b = 0;
             break;
@@ -1258,6 +1284,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
         }
         ev_slow_exit(o);
         buckets_unlock(held_b, nheld);
+        for (int i = 0; i < nwake; i++) sig_shared_sleeper_kick(wake_slots[i]);
         break;
     }
     if (nout && (ret == 0 || ret == -LX_EOWNERDEAD) && lkd_user_write(arg, out, (size_t)nout * 4) < 0) return -LX_EFAULT;
@@ -1372,7 +1399,7 @@ int lkd_ntsync_import(int host_fd, lkd_fdobj **out)
 void sig_ntsync_host_exit(void)
 {
     if (!g_nt) return;
-    pid_t me = getpid();
+    pid_t me = nt_mypid();
     pthread_mutex_lock(&g_files_lock);
     wait_all_lock();
     for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
@@ -1392,4 +1419,8 @@ void sig_ntsync_host_exit(void)
 }
 
 /* In a fork child: the list lock may have been held by a thread that does not exist here. */
-void sig_ntsync_fork_child(void) { pthread_mutex_init(&g_files_lock, NULL); }
+void sig_ntsync_fork_child(void)
+{
+    atomic_store_explicit(&g_nt_pid, 0, memory_order_relaxed);
+    pthread_mutex_init(&g_files_lock, NULL);
+}

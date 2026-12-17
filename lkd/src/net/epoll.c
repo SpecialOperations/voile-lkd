@@ -42,6 +42,7 @@ struct ep_item {
     uint32_t events;                         /* as registered, with ERR|HUP added */
     uint64_t data;
     uint32_t gen;                            /* slot generation, 0 = free slot */
+    uint32_t slot;                           /* index in ep->slots */
     int regs;                                /* bit 0: READ registered, bit 1: WRITE registered, bit 2: READ is edge-triggered */
     int hfd;                                 /* wait source registered with the kqueue, -1 if none */
     int disabled;                            /* EPOLLONESHOT fired */
@@ -59,6 +60,7 @@ struct ep {
     uint32_t *freelist;
     uint32_t nfree;
     uint32_t count;
+    _Atomic uint32_t npoll_only;
     struct net_kqobj kq;
 };
 
@@ -76,12 +78,6 @@ static struct ep_item *ep_find(struct ep *ep, int fd, lkd_fdobj *obj)
     for (struct ep_item *it = ep->hash[(unsigned)fd & 255]; it; it = it->hnext)
         if (it->fd == fd && it->obj == obj) return it;
     return NULL;
-}
-
-static int slot_of(struct ep *ep, struct ep_item *it)
-{
-    for (uint32_t i = 0; i < ep->nslots; i++) if (ep->slots[i] == it) return (int)i;
-    return -1;
 }
 
 static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
@@ -103,6 +99,7 @@ static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
         *slot = ep->nslots++;
     }
     it->gen = ++ep->next_gen ? ep->next_gen : (ep->next_gen = 1);
+    it->slot = *slot;
     ep->slots[*slot] = it;
     ep->count++;
     return it;
@@ -119,11 +116,16 @@ static void ep_free_item(struct ep *ep, lkd_fdobj *self, struct ep_item *it)
         if (it->regs & 2) EV_SET(&kev[n++], it->hfd, EVFILT_WRITE, EV_DELETE, 0, 0, 0);
         for (int i = 0; i < n; i++) kevent(kq, &kev[i], 1, NULL, 0, NULL);   /* ENOENT when already gone */
     }
+    if (it->poll_only) {
+        atomic_fetch_sub_explicit(&ep->npoll_only, 1, memory_order_release);
+        it->poll_only = 0;
+    }
+    if (it->obj) atomic_fetch_sub_explicit(&it->obj->epoll_watches, 1, memory_order_relaxed);
     struct ep_item **pp = &ep->hash[(unsigned)it->fd & 255];
     while (*pp && *pp != it) pp = &(*pp)->hnext;
     if (*pp) *pp = it->hnext;
-    int s = slot_of(ep, it);
-    if (s >= 0) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = (uint32_t)s; }
+    uint32_t s = it->slot;
+    if (s < ep->nslots && ep->slots[s] == it) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = s; }
     ep->count--;
     free(it);
 }
@@ -136,14 +138,17 @@ static int wants_write(uint32_t ev) { return (ev & (LX_EPOLLOUT | LX_EPOLLWRNORM
 /* (Re)register the item's filters. Returns 0 or -errno. */
 static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuild)
 {
+    struct ep *ep = self->priv;
     int kq = ep_kq(self);
     int hfd;
     short hev;
+    int old_po = it->poll_only;
     it->poll_only = 0;
     if (!net_obj_waitsrc(it->obj, it->events, &hfd, &hev)) {
         it->hfd = -1;
         it->regs = 0;
         it->poll_only = 1;                   /* nothing can wake us: scanned at every wait */
+        if (!old_po) atomic_fetch_add_explicit(&ep->npoll_only, 1, memory_order_release);
         return 0;
     }
     int rd = wants_read(it->events), wr = wants_write(it->events);
@@ -151,6 +156,10 @@ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuil
     if (notify_only) {
         rd = 1;                              /* the notify pipe is read-only */
         if (wr) it->poll_only = 1;           /* OUT cannot be signalled by the pipe */
+    }
+    if (it->poll_only != old_po) {
+        if (it->poll_only) atomic_fetch_add_explicit(&ep->npoll_only, 1, memory_order_release);
+        else atomic_fetch_sub_explicit(&ep->npoll_only, 1, memory_order_release);
     }
     if (!rd && !wr) rd = 1;                  /* ERR|HUP only: the read filter reports EOF */
     uint16_t add = EV_ADD | EV_ENABLE | ((it->events & LX_EPOLLET) ? EV_CLEAR : 0);
@@ -226,6 +235,10 @@ static void ep_release(lkd_fdobj *o)
     if (ep->prev) ep->prev->next = ep->next;
     else if (g_eps == ep) g_eps = ep->next;
     if (ep->next) ep->next->prev = ep->prev;
+    for (uint32_t i = 0; i < ep->nslots; i++) {
+        struct ep_item *it = ep->slots[i];
+        if (it && it->obj) atomic_fetch_sub_explicit(&it->obj->epoll_watches, 1, memory_order_relaxed);
+    }
     net_unlock();
     net_kqobj_del(&ep->kq);
     for (uint32_t i = 0; i < ep->nslots; i++) free(ep->slots[i]);
@@ -286,6 +299,7 @@ static void ep_rebuild(lkd_fdobj *o)
 
 void net_epoll_forget_object(lkd_fdobj *o)
 {
+    if (atomic_load_explicit(&o->epoll_watches, memory_order_relaxed) == 0) return;
     net_lock();
     for (struct ep *ep = g_eps; ep; ep = ep->next) {
         for (uint32_t i = 0; i < ep->nslots; i++) {
@@ -407,7 +421,8 @@ LKD_SYSCALL(epoll_ctl)
         it->hnext = ep->hash[(unsigned)fd & 255];
         ep->hash[(unsigned)fd & 255] = it;
         int ar = ep_arm(eo, it, slot, 0);
-        if (ar < 0) { ep_free_item(ep, eo, it); net_unlock(); r = ar; goto out; }
+        if (ar < 0) { it->obj = NULL; ep_free_item(ep, eo, it); net_unlock(); r = ar; goto out; }
+        atomic_fetch_add_explicit(&o->epoll_watches, 1, memory_order_relaxed);
         r = 0;
         break;
     }
@@ -416,8 +431,7 @@ LKD_SYSCALL(epoll_ctl)
         it->events = events;
         it->data = ev.data;
         it->disabled = 0;
-        int s = slot_of(ep, it);
-        int ar = ep_arm(eo, it, (uint32_t)s, 0);
+        int ar = ep_arm(eo, it, it->slot, 0);
         r = ar < 0 ? ar : 0;
         break;
     }
@@ -449,31 +463,33 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
     struct { uint32_t slot, gen; } cand[EP_KEV_BATCH + 1];
 
     /* 1. items the wait source cannot signal completely */
-    net_lock();
-    for (uint32_t i = 0; i < ep->nslots && n < max; i++) {
-        struct ep_item *it = ep->slots[i];
-        if (!it || !it->poll_only || it->disabled) continue;
-        lkd_fdobj *ob = it->obj;
-        uint32_t ev = it->events, flags = ev;
-        uint64_t data = it->data;
-        int rc = atomic_load(&ob->refs);
-        while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
-        if (rc <= 0) continue;
-        net_unlock();
-        uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
-        lkd_fdobj_put(ob);
+    if (atomic_load_explicit(&ep->npoll_only, memory_order_acquire) != 0) {
         net_lock();
-        if (!r) continue;
-        out[n].events = r;
-        out[n].data = data;
-        n++;
-        if (flags & LX_EPOLLONESHOT) {
-            struct ep_item *cur = i < ep->nslots ? ep->slots[i] : NULL;
-            if (cur == it) it->disabled = 1;
+        for (uint32_t i = 0; i < ep->nslots && n < max; i++) {
+            struct ep_item *it = ep->slots[i];
+            if (!it || !it->poll_only || it->disabled) continue;
+            lkd_fdobj *ob = it->obj;
+            uint32_t ev = it->events, flags = ev;
+            uint64_t data = it->data;
+            int rc = atomic_load(&ob->refs);
+            while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+            if (rc <= 0) continue;
+            net_unlock();
+            uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
+            lkd_fdobj_put(ob);
+            net_lock();
+            if (!r) continue;
+            out[n].events = r;
+            out[n].data = data;
+            n++;
+            if (flags & LX_EPOLLONESHOT) {
+                struct ep_item *cur = i < ep->nslots ? ep->slots[i] : NULL;
+                if (cur == it) it->disabled = 1;
+            }
         }
+        net_unlock();
+        if (n >= max) return n;
     }
-    net_unlock();
-    if (n >= max) return n;
 
     /* 2. kqueue candidates */
     struct timespec zero = { 0, 0 };
@@ -529,12 +545,24 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
     if (!eo) return -LX_EBADF;
     if (!EP(eo)) { lkd_fdobj_put(eo); return -LX_EINVAL; }
     int cap = maxevents < 1024 ? maxevents : 1024;
-    struct ready *rd = malloc((size_t)cap * sizeof *rd);
+    struct ready stack_rd[128];
+    struct ready *rd = cap <= 128 ? stack_rd : malloc((size_t)cap * sizeof *rd);
     if (!rd) { lkd_fdobj_put(eo); return -LX_ENOMEM; }
     int64_t ret;
     for (;;) {
         int n = ep_collect(eo, rd, cap);
         if (n > 0) {
+            if (n <= 128) {
+                struct lx_epoll_event stack_ev[128];
+                for (int i = 0; i < n; i++) {
+                    stack_ev[i].events = rd[i].events;
+                    stack_ev[i].data = rd[i].data;
+                }
+                if (lkd_user_write(evp, stack_ev, (size_t)n * sizeof stack_ev[0]) == 0) {
+                    ret = n;
+                    goto done;
+                }
+            }
             for (int i = 0; i < n; i++) {
                 struct lx_epoll_event ev = { rd[i].events, rd[i].data };
                 if (lkd_user_write(evp + (uint64_t)i * sizeof ev, &ev, sizeof ev) < 0) {
@@ -552,7 +580,7 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
         if (w == 0) deadline = 0;               /* timed out: one last scan */
     }
 done:
-    free(rd);
+    if (rd != stack_rd) free(rd);
     lkd_fdobj_put(eo);
     return ret;
 }
