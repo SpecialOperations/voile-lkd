@@ -799,17 +799,27 @@ LT_TEST(single_with_alert_and_dead_waiter_reap)
     LT_EQ(wa.index, 0);
 
     /* Cross-process dead waiters (multi-object and 0-object) are reaped cleanly before EVENT_SET consumes ev. */
+    int rfd[2];
+    LT_EQ(pipe(rfd), 0);
     fflush(NULL);
     pid_t c = lkd_fork_host(T, 0);
     if (c == 0) {
         alarm(20);
+        close(rfd[0]);
         struct w zw;
         w_start(&zw, 3, 0, &ev, 0, 1, -1);
+        char ready = 1;
+        if (write(rfd[1], &ready, 1) != 1) _exit(1);
+        close(rfd[1]);
         uint32_t cidx = 0;
         wait_as(T, 2, 0, &ev, 1, -1, 1, alert, &cidx);
         _exit(0);
     }
     LT_CHECK(c > 0);
+    close(rfd[1]);
+    char ready = 0;
+    LT_EQ(read(rfd[0], &ready, 1), 1);
+    close(rfd[0]);
     usleep(40000);
     kill(c, SIGKILL);
     int st = 0;
