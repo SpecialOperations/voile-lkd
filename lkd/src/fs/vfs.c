@@ -141,6 +141,7 @@ static int mount_add(const char *guest_path, int kind, const char *host_dir, int
     /* Old strings are leaked on replacement on purpose: concurrent lock-free readers may hold them. */
     *m = nm;
     if (idx < 0) atomic_store_explicit(&g_nmounts, n + 1, memory_order_release);
+    fs_dircache_invalidate();
     pthread_mutex_unlock(&g_mount_add_lock);
     return 0;
 }
@@ -152,6 +153,7 @@ void lkd_fs_set_root_ro(int ro)
     int n = fs_mount_count();
     for (int i = 0; i < n; i++)
         if (strcmp(g_mounts[i].gpath, "/") == 0) g_mounts[i].ro = ro;
+    fs_dircache_invalidate();
 }
 
 int lkd_vfs_mount_bind(const char *guest_path, const char *host_dir, int ro)
@@ -192,12 +194,13 @@ int lkd_fs_host_to_guest(const char *host_path, char *out, size_t cap)
 
 struct lkd_fsctx {
     _Atomic int refs;
-    char *cwd;
-    char *root;
-    uint32_t umask;
+    _Atomic uint64_t seq;
+    _Atomic uint32_t umask;
+    char cwd[LX_PATH_MAX];
+    char root[LX_PATH_MAX];
 };
 
-/* One lock for every fsctx (rank LKD_RANK_VFS): operations are a few string copies. */
+/* Serializes rare cwd/root writes and fork hooks; readers use per-ctx seqlock lock-free. */
 static pthread_mutex_t g_fsctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 lkd_fsctx *lkd_fsctx_new(void)
@@ -205,10 +208,33 @@ lkd_fsctx *lkd_fsctx_new(void)
     lkd_fsctx *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     atomic_init(&c->refs, 1);
-    c->cwd = strdup("/");
-    c->root = strdup("/");
-    c->umask = 022;
+    atomic_init(&c->seq, 0);
+    atomic_init(&c->umask, 022);
+    c->cwd[0] = '/';
+    c->root[0] = '/';
     return c;
+}
+
+static void fsctx_read_both(lkd_fsctx *c, char *cwd_out, char *root_out, uint32_t *umask_out)
+{
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&c->seq, memory_order_acquire);
+        if (s1 & 1u) { sched_yield(); continue; }
+        if (cwd_out) {
+            size_t n = strnlen(c->cwd, LX_PATH_MAX - 1);
+            memcpy(cwd_out, c->cwd, n);
+            cwd_out[n] = '\0';
+        }
+        if (root_out) {
+            size_t n = strnlen(c->root, LX_PATH_MAX - 1);
+            memcpy(root_out, c->root, n);
+            root_out[n] = '\0';
+        }
+        if (umask_out) *umask_out = atomic_load_explicit(&c->umask, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&c->seq, memory_order_relaxed);
+        if (s1 == s2) return;
+    }
 }
 
 lkd_fsctx *lkd_fsctx_clone(lkd_fsctx *parent, uint64_t clone_flags)
@@ -218,19 +244,16 @@ lkd_fsctx *lkd_fsctx_clone(lkd_fsctx *parent, uint64_t clone_flags)
     lkd_fsctx *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     atomic_init(&c->refs, 1);
-    pthread_mutex_lock(&g_fsctx_lock);
-    c->cwd = strdup(parent->cwd);
-    c->root = strdup(parent->root);
-    c->umask = parent->umask;
-    pthread_mutex_unlock(&g_fsctx_lock);
+    atomic_init(&c->seq, 0);
+    uint32_t u = 022;
+    fsctx_read_both(parent, c->cwd, c->root, &u);
+    atomic_init(&c->umask, u);
     return c;
 }
 
 void lkd_fsctx_put(lkd_fsctx *c)
 {
     if (!c || atomic_fetch_sub(&c->refs, 1) != 1) return;
-    free(c->cwd);
-    free(c->root);
     free(c);
 }
 
@@ -238,9 +261,20 @@ static void copy_field(lkd_task *t, int which, char *out, size_t cap)
 {
     lkd_fsctx *c = t ? t->fsctx : NULL;
     if (!c) { snprintf(out, cap, "/"); return; }
-    pthread_mutex_lock(&g_fsctx_lock);
-    snprintf(out, cap, "%s", which ? c->root : c->cwd);
-    pthread_mutex_unlock(&g_fsctx_lock);
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&c->seq, memory_order_acquire);
+        if (s1 & 1u) { sched_yield(); continue; }
+        const char *src = which ? c->root : c->cwd;
+        size_t len = strnlen(src, LX_PATH_MAX - 1);
+        if (cap > 0) {
+            size_t n = len < cap - 1 ? len : cap - 1;
+            memcpy(out, src, n);
+            out[n] = '\0';
+        }
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&c->seq, memory_order_relaxed);
+        if (s1 == s2) return;
+    }
 }
 void fs_get_cwd(lkd_task *t, char *out, size_t cap) { copy_field(t, 0, out, cap); }
 void fs_get_root(lkd_task *t, char *out, size_t cap) { copy_field(t, 1, out, cap); }
@@ -249,14 +283,13 @@ static void set_field(lkd_task *t, int which, const char *v)
 {
     lkd_fsctx *c = t ? t->fsctx : NULL;
     if (!c) return;
-    char *n = strdup(v);
-    if (!n) return;
     pthread_mutex_lock(&g_fsctx_lock);
-    char **f = which ? &c->root : &c->cwd;
-    char *old = *f;
-    *f = n;
+    uint64_t s = atomic_load_explicit(&c->seq, memory_order_relaxed);
+    atomic_store_explicit(&c->seq, s + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    snprintf(which ? c->root : c->cwd, LX_PATH_MAX, "%s", v);
+    atomic_store_explicit(&c->seq, s + 2, memory_order_release);
     pthread_mutex_unlock(&g_fsctx_lock);
-    free(old);
 }
 void fs_set_cwd(lkd_task *t, const char *g) { set_field(t, 0, g); }
 void fs_set_root(lkd_task *t, const char *g) { set_field(t, 1, g); }
@@ -264,11 +297,7 @@ void fs_set_root(lkd_task *t, const char *g) { set_field(t, 1, g); }
 uint32_t lkd_vfs_umask(lkd_task *t)
 {
     lkd_fsctx *c = t ? t->fsctx : NULL;
-    if (!c) return 022;
-    pthread_mutex_lock(&g_fsctx_lock);
-    uint32_t u = c->umask;
-    pthread_mutex_unlock(&g_fsctx_lock);
-    return u;
+    return c ? atomic_load_explicit(&c->umask, memory_order_relaxed) : 022;
 }
 
 /* umask(2): set and return the previous value. */
@@ -277,11 +306,7 @@ uint32_t fs_swap_umask(lkd_task *t, uint32_t nu)
 {
     lkd_fsctx *c = t ? t->fsctx : NULL;
     if (!c) return 022;
-    pthread_mutex_lock(&g_fsctx_lock);
-    uint32_t old = c->umask;
-    c->umask = nu & 0777;
-    pthread_mutex_unlock(&g_fsctx_lock);
-    return old;
+    return atomic_exchange_explicit(&c->umask, nu & 0777u, memory_order_acq_rel);
 }
 
 void lkd_fs_fsctx_fork_prepare(void) { pthread_mutex_lock(&g_fsctx_lock); pthread_mutex_lock(&g_mount_add_lock); }
@@ -290,6 +315,7 @@ void lkd_fs_fsctx_fork_child(void)
 {
     lkd_fork_reinit_mutex(&g_fsctx_lock, 0);
     lkd_fork_reinit_mutex(&g_mount_add_lock, 0);
+    fs_dircache_invalidate();
 }
 
 /* Linux getcwd(2) (fs/d_path.c): "/path" relative to the root; "(unreachable)/path" when the cwd is
@@ -299,11 +325,10 @@ int lkd_vfs_getcwd(lkd_task *t, char *out, size_t cap)
     char cwd[LX_PATH_MAX], root[LX_PATH_MAX], tmp[LX_PATH_MAX + 16];
     fs_get_cwd(t, cwd, sizeof cwd);
     fs_get_root(t, root, sizeof root);
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, LX_AT_FDCWD, cwd, FS_R_FOLLOW | FS_R_GLOBAL, r);
     int gone = rc < 0 || !r->exists || strcmp(r->gpath, cwd) != 0;
-    free(r);
     if (gone) return -LX_ENOENT;
     size_t rl = strlen(root);
     if (rl == 1) snprintf(tmp, sizeof tmp, "%s", cwd);
@@ -425,13 +450,114 @@ static int join(char *dst, size_t cap, const char *a, const char *b)
 }
 
 /* openat2 RESOLVE_* restrictions for the resolutions of the calling thread (fs_restrict_set). */
+/* ---- 256-entry verified host directory prefix cache ------------------------------------------ */
+
+#define FS_DIRCACHE_SIZE   256u
+#define FS_DIRCACHE_TTL_NS 500000000LL
+
+struct fs_dir_slot {
+    _Atomic uint64_t seq;
+    uint64_t epoch;
+    int64_t expire_ns;
+    uint32_t hash;
+    uint16_t glen;
+    char gpath[LX_PATH_MAX];
+};
+
+static struct fs_dir_slot g_dircache[FS_DIRCACHE_SIZE];
+static _Atomic uint64_t g_dir_epoch = 1;
+
+void fs_dircache_invalidate(void)
+{
+    atomic_fetch_add_explicit(&g_dir_epoch, 1, memory_order_release);
+}
+
+static uint32_t fs_dir_hash(const char *s, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) { h ^= (uint8_t)s[i]; h *= 16777619u; }
+    return h;
+}
+
+static int fs_dircache_hit(const char *gpath, size_t len)
+{
+    if (len <= 1 || len >= LX_PATH_MAX) return 0;
+    uint32_t h = fs_dir_hash(gpath, len);
+    uint64_t ep = atomic_load_explicit(&g_dir_epoch, memory_order_acquire);
+    int64_t now = lkd_host_mono_ns();
+    struct fs_dir_slot *s = &g_dircache[h & (FS_DIRCACHE_SIZE - 1u)];
+    uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
+    if ((s1 & 1u) || s1 == 0) return 0;
+    int ok = (s->epoch == ep && now <= s->expire_ns && s->hash == h && s->glen == (uint16_t)len &&
+              memcmp(s->gpath, gpath, len) == 0);
+    atomic_thread_fence(memory_order_acquire);
+    uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
+    return ok && s1 == s2;
+}
+
+static void fs_dircache_put(const char *gpath)
+{
+    size_t len = strlen(gpath);
+    if (len <= 1 || len >= LX_PATH_MAX) return;
+    uint32_t h = fs_dir_hash(gpath, len);
+    struct fs_dir_slot *s = &g_dircache[h & (FS_DIRCACHE_SIZE - 1u)];
+    uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
+    if (seq & 1u) return;
+    if (!atomic_compare_exchange_strong_explicit(&s->seq, &seq, seq + 1,
+            memory_order_acquire, memory_order_relaxed)) return;
+    s->epoch = atomic_load_explicit(&g_dir_epoch, memory_order_acquire);
+    s->expire_ns = lkd_host_mono_ns() + FS_DIRCACHE_TTL_NS;
+    s->hash = h;
+    s->glen = (uint16_t)len;
+    memcpy(s->gpath, gpath, len + 1);
+    atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
+}
+
+static int fs_dircache_try_fastforward(const char *base, const char *pending,
+                                       char *dir_out, size_t dir_cap, const char **tail_out)
+{
+    size_t dlen = strlen(base);
+    if (dlen >= dir_cap) return 0;
+    memcpy(dir_out, base, dlen + 1);
+    const char *best_tail = NULL;
+    size_t best_len = 0;
+    const char *cur = pending;
+    for (;;) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        const char *sl = strchr(cur, '/');
+        if (!sl) break;
+        const char *after = sl + 1;
+        while (*after == '/') after++;
+        if (!*after) break;
+        size_t clen = (size_t)(sl - cur);
+        if (clen == 1 && cur[0] == '.') { cur = after; continue; }
+        if (clen == 2 && cur[0] == '.' && cur[1] == '.') break;
+        if (clen > LX_NAME_MAX) return 0;
+        size_t need = (dlen > 1 ? dlen + 1 : 1) + clen;
+        if (need >= dir_cap) return 0;
+        if (dlen > 1) dir_out[dlen++] = '/';
+        memcpy(dir_out + dlen, cur, clen);
+        dlen += clen;
+        dir_out[dlen] = '\0';
+        best_len = dlen;
+        best_tail = after;
+        cur = after;
+    }
+    if (!best_tail || !fs_dircache_hit(dir_out, best_len)) return 0;
+    *tail_out = best_tail;
+    return 1;
+}
+
 static _Thread_local const struct fs_restrict *tl_restrict;
 void fs_restrict_set(const struct fs_restrict *rs) { tl_restrict = rs; }
 
 /* imported from HL vfs.c (hl_vfs_resolve_at), adapted: per-task root and cwd, virtual mounts, magic
  * links, trailing-slash rules of Linux path_lookupat. */
-int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct fs_res *r)
+static int fs_resolve_inner(lkd_task *t, int dirfd, const char *path, unsigned flags,
+                            struct fs_res *r, int use_cache, int *used_cache)
 {
+    *used_cache = 0;
     if (!path[0]) return -LX_ENOENT;
     char root[LX_PATH_MAX], resolved[LX_PATH_MAX], cand[LX_PATH_MAX];
     char pending[2 * LX_PATH_MAX], remainder[2 * LX_PATH_MAX], target[LX_PATH_MAX];
@@ -462,7 +588,15 @@ int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct 
         if (rc < 0) return rc;
     }
     if (strlen(path) >= sizeof pending) return -LX_ENAMETOOLONG;
-    snprintf(pending, sizeof pending, "%s", path);
+    const char *tail = NULL;
+    if (use_cache && (!rs || rs->resolve == 0) &&
+        fs_dircache_try_fastforward(resolved, path, cand, sizeof cand, &tail)) {
+        snprintf(resolved, sizeof resolved, "%s", cand);
+        snprintf(pending, sizeof pending, "%s", tail);
+        *used_cache = 1;
+    } else {
+        snprintf(pending, sizeof pending, "%s", path);
+    }
     unsigned links = 0;
     int looked = 0; /* r describes `resolved` */
     r->trailing_slash = 0;
@@ -528,6 +662,8 @@ int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct 
             continue;
         }
         if ((!is_final || had_slash) && !LX_S_ISDIR(fs_res_mode(r))) return -LX_ENOTDIR;
+        if (!r->synthetic && r->mnt && r->mnt->kind == FS_MNT_HOST && LX_S_ISDIR(fs_res_mode(r)))
+            fs_dircache_put(cand);
         snprintf(resolved, sizeof resolved, "%s", cand);
         looked = 1;
         memmove(pending, remainder, strlen(remainder) + 1);
@@ -537,43 +673,54 @@ int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct 
         if (rc < 0) return rc;
         if (!r->exists) return -LX_ENOENT;
         if (!LX_S_ISDIR(fs_res_mode(r))) return -LX_ENOTDIR;
+        if (!r->synthetic && r->mnt && r->mnt->kind == FS_MNT_HOST)
+            fs_dircache_put(resolved);
     }
     return 0;
+}
+
+int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct fs_res *r)
+{
+    int used_cache = 0;
+    int rc = fs_resolve_inner(t, dirfd, path, flags, r, 1, &used_cache);
+    if (used_cache && (rc < 0 || !r->exists)) {
+        fs_dircache_invalidate();
+        rc = fs_resolve_inner(t, dirfd, path, flags, r, 0, &used_cache);
+    }
+    return rc;
 }
 
 /* ---- Path API of vfs.h ------------------------------------------------------------------------- */
 
 int64_t lkd_vfs_readlink(lkd_task *t, int dirfd, const char *gpath, char *buf, size_t cap)
 {
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int64_t rc = fs_resolve(t, dirfd, gpath, 0, r);
     if (rc == 0) {
         if (!res_is_link(r)) rc = -LX_EINVAL;
         else rc = res_readlink(t, r, buf, cap);
     }
-    free(r);
     return rc;
 }
 
 int lkd_vfs_realpath(lkd_task *t, int dirfd, const char *gpath, char *out, size_t cap)
 {
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, gpath, FS_R_FOLLOW | FS_R_NOMAGIC, r);
     if (rc == 0) {
         size_t n = strlen(r->gpath);
         if (n + 1 > cap) rc = -LX_ENAMETOOLONG;
         else { memcpy(out, r->gpath, n + 1); rc = (int)n; }
     }
-    free(r);
     return rc;
 }
 
 int lkd_vfs_to_host(lkd_task *t, int dirfd, const char *gpath, int flags, char *host_out, size_t cap)
 {
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     unsigned rf = (flags & LX_AT_SYMLINK_NOFOLLOW) ? 0 : FS_R_FOLLOW;
     int rc = fs_resolve(t, dirfd, gpath, rf | FS_R_NOMAGIC, r);
     if (rc == 0 && !r->exists) rc = -LX_ENOENT;
@@ -583,7 +730,6 @@ int lkd_vfs_to_host(lkd_task *t, int dirfd, const char *gpath, int flags, char *
         if (n + 1 > cap) rc = -LX_ENAMETOOLONG;
         else memcpy(host_out, r->host, n + 1);
     }
-    free(r);
     return rc;
 }
 

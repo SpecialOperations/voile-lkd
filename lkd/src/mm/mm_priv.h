@@ -250,7 +250,9 @@ struct lkd_mm {
      * reclaimed meanwhile show up at the next refresh: RSS is up to MM_RSS_TTL_NS old. */
     uint64_t map_gen, rss_gen;
     int64_t rss_ns;
+    int64_t hiwater_rss_ns;
     uint64_t rss_anon, rss_file, rss_shmem;
+    _Atomic int watch_active;
 };
 
 /* Window (one per host process). */
@@ -348,6 +350,8 @@ void mm_watch_clear_all(void);
 void mm_watch_fork_child(void);
 void mm_unwatch_range(uint64_t p, uint64_t q);          /* host pages [p, q), any size */
 uint64_t mm_next_watched(uint64_t p, uint64_t q);      /* first watched host page in [p, q), or q */
+uint64_t mm_next_validated(uint64_t p, uint64_t q);    /* first SMC-validated host page in [p, q), or q */
+int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e);
 int mm_same_object(const struct mm_backing *a, const struct mm_backing *b); /* same shared object */
 /* Host pages of this process that map the same bytes of a shared object as host page p, p included (at
  * most cap). VMA read lock taken inside. */

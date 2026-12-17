@@ -67,11 +67,10 @@ int lkd_vfs_open(lkd_task *t, int dirfd, const char *gpath, uint32_t fl, uint32_
     if ((fl & LX_O_TMPFILE) == LX_O_TMPFILE) {
         uint32_t acc = fl & LX_O_ACCMODE;
         if (acc != LX_O_WRONLY && acc != LX_O_RDWR) return -LX_EINVAL;
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, dirfd, gpath, FS_R_FOLLOW, r);
         if (rc == 0 && !LX_S_ISDIR(fs_res_mode(r))) rc = -LX_ENOTDIR;
-        free(r);
         /* Unnamed temporary files need file system support (Linux: -EOPNOTSUPP when the fs lacks
          * ->tmpfile). Host directories cannot create one; glibc tmpfile() then falls back. */
         return rc < 0 ? rc : -LX_EOPNOTSUPP;
@@ -80,11 +79,10 @@ int lkd_vfs_open(lkd_task *t, int dirfd, const char *gpath, uint32_t fl, uint32_
     unsigned rf = 0;
     if (!(fl & LX_O_NOFOLLOW) && !((fl & LX_O_CREAT) && (fl & LX_O_EXCL))) rf |= FS_R_FOLLOW;
     if (fl & LX_O_CREAT) rf |= FS_R_CREATE;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, gpath, rf, r);
     if (rc == 0) rc = open_resolved(t, r, fl, mode, out);
-    free(r);
     return rc;
 }
 
@@ -97,13 +95,12 @@ static int fs_rec_import(lkd_task *t, uint32_t fl, const void *data, size_t len,
     if (!len || memchr(gp, 0, len) != gp + len - 1 || gp[0] != '/') return -LX_EINVAL;
     uint32_t keep = (fl & LX_O_PATH) ? (fl & (LX_O_PATH | LX_O_NOFOLLOW))
                                      : (fl & (LX_O_ACCMODE | LX_O_NONBLOCK | LX_O_APPEND | LX_O_DIRECTORY | LX_O_NOATIME));
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     unsigned rf = FS_R_GLOBAL | FS_R_NOMAGIC | ((keep & LX_O_NOFOLLOW) ? 0 : FS_R_FOLLOW);
     int rc = fs_resolve(t, LX_AT_FDCWD, gp, rf, r);
     if (rc == 0 && !r->exists) rc = -LX_ENOENT;
     if (rc == 0) rc = open_resolved(t, r, keep, 0, out);
-    free(r);
     return rc;
 }
 

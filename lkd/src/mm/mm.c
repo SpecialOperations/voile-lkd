@@ -279,9 +279,11 @@ void lkd_mm_reset_for_exec(lkd_mm *mm)
     mm->locked_bytes = 0;
     mm->hiwater_vm = mm->hiwater_rss = 0;   /* a new mm at exec */
     mm->rss_ns = 0;
+    mm->hiwater_rss_ns = 0;
     mm->rss_anon = mm->rss_file = mm->rss_shmem = 0;
     mm->mmap_base = default_mmap_base();
     vt_views_clear(&mm->vt);
+    atomic_store_explicit(&mm->watch_active, 0, memory_order_release);
     mm_watch_clear_all();
     mm_wlock_same(mm);
     mm_wunlock_same(mm);
@@ -576,13 +578,19 @@ static void host_rss(uint64_t *anon, uint64_t *rest)
     *rest = vi.resident_size - *anon;
 }
 
-/* update_hiwater_vm and update_hiwater_rss: called before VMAs go away. mmap lock held. */
+/* update_hiwater_vm and update_hiwater_rss: called before VMAs go away. mmap lock held.
+ * Rate-limit task_info(TASK_VM_INFO) on small unmaps to avoid hammering the XNU VM map lock. */
 static void hiwater_before_unmap(lkd_mm *mm, uint64_t start, uint64_t end)
 {
     if (start <= mm_win.g_lo && end >= mm_win.g_hi) return; /* exec reset or destruction: the mm restarts */
+    if (mm->vt.total > mm->hiwater_vm) mm->hiwater_vm = mm->vt.total;
+    int64_t now = lkd_host_mono_ns();
+    if (mm->hiwater_rss_ns != 0 && (end - start) < (4ull << 20) &&
+        (now - mm->hiwater_rss_ns) < 50000000LL)
+        return;
+    mm->hiwater_rss_ns = now;
     uint64_t anon, rest;
     host_rss(&anon, &rest);
-    if (mm->vt.total > mm->hiwater_vm) mm->hiwater_vm = mm->vt.total;
     if (anon + rest > mm->hiwater_rss) mm->hiwater_rss = anon + rest;
 }
 
@@ -615,7 +623,7 @@ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *i
             if (HP_DOWN(v->start) <= pg_lo) was_lo = 1;
             if (HP_DOWN(v->end - 1) >= pg_hi) was_hi = 1;
         }
-        if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, v->start, v->end);
+        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, v->start, v->end)) mm_inval_add(iv, v->start, v->end);
         if (v->vflags & VF_LOCKED) {
             mm->locked_bytes -= v->end - v->start;
             munlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start));
@@ -863,7 +871,7 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
     mm_merge_around(mm, s, e);
     mm_host_refresh(mm, s, e);
     if (!hostshared) mm_watch_unlock();
-    if (rq->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+    if ((rq->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e)) mm_inval_add(iv, s, e);
     return (int64_t)s;
 }
 
@@ -897,7 +905,7 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
         if (v->prot != prot) {
             if ((err = mm_split(mm, cur)) || (err = mm_split(mm, pe))) break;
             v = vt_find(&mm->vt, cur);
-            if ((v->prot | prot) & LX_PROT_EXEC) mm_inval_add(iv, cur, pe);
+            if (((v->prot | prot) & LX_PROT_EXEC) && mm_range_needs_inval(mm, cur, pe)) mm_inval_add(iv, cur, pe);
             mm_wlock_same(mm);
             vt_account(&mm->vt, v, -1);
             v->prot = prot;
@@ -1673,7 +1681,9 @@ void lkd_mm_fork_child(lkd_task *t)
     mm->vt.vma_gen = &mm->vma_gen;
     atomic_fetch_add_explicit(&mm->vma_gen, 2, memory_order_release);
     mm_publish_vma_count(mm);
+    mm->hiwater_rss_ns = 0;
     /* the child inherits no translations: no watch, every page gets its VMA protection back */
+    atomic_store_explicit(&mm->watch_active, 0, memory_order_release);
     mm_watch_clear_all();
     for (mm_vma *v = vt_first(&mm->vt); v; v = vt_next(&mm->vt, v)) mm_host_refresh(mm, v->start, v->end);
     mm_unlock(mm);

@@ -59,13 +59,12 @@ static int64_t do_mkdirat(lkd_task *t, int dirfd, uint64_t pg, uint32_t mode)
     char path[LX_PATH_MAX];
     int n = get_path_arg(pg, path);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, path, FS_R_CREATE, r);
     if (rc == 0 && (r->exists || dotty(path))) rc = -LX_EEXIST;
     if (rc == 0) rc = ns_writable(r, 1);
     if (rc == 0 && mkdir(r->host, (mode_t)(mode & 01777 & ~lkd_vfs_umask(t))) < 0) rc = (int)LKD_HOST_ERR();
-    free(r);
     return rc;
 }
 LKD_SYSCALL(mkdir) { return do_mkdirat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1)); }
@@ -77,26 +76,26 @@ static int64_t do_rmdir(lkd_task *t, int dirfd, const char *path)
     if (d == 1) return -LX_EINVAL;
     if (d == 2) return -LX_ENOTEMPTY;
     if (d == 3) return -LX_EBUSY;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, path, 0, r);
     if (rc == 0 && !LX_S_ISDIR(fs_res_mode(r))) rc = -LX_ENOTDIR;
     if (rc == 0 && (fs_is_mount_point(r->gpath) || r->synthetic)) rc = -LX_EBUSY;
     if (rc == 0) rc = ns_writable(r, 0);
     if (rc == 0 && rmdir(r->host) < 0) rc = (int)LKD_HOST_ERR();
-    free(r);
+    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 
 static int64_t do_unlink(lkd_task *t, int dirfd, const char *path)
 {
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, path, 0, r);
     if (rc == 0 && LX_S_ISDIR(fs_res_mode(r))) rc = -LX_EISDIR;
     if (rc == 0) rc = ns_writable(r, 0);
     if (rc == 0 && unlink(r->host) < 0) rc = (int)LKD_HOST_ERR();
-    free(r);
+    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 
@@ -140,8 +139,9 @@ static int64_t do_renameat2(lkd_task *t, int ofd, uint64_t opg, int nfd, uint64_
     if (n < 0) return n;
     if (flags & LX_AT_RENAME_WHITEOUT) return -LX_EPERM;   /* needs CAP_MKNOD */
     if (dotty(op) || dotty(np)) return -LX_EBUSY;
-    struct fs_res *ro = malloc(sizeof *ro), *rn = malloc(sizeof *rn);
-    int rc = (!ro || !rn) ? -LX_ENOMEM : 0;
+    struct fs_res ro_buf, rn_buf;
+    struct fs_res *ro = &ro_buf, *rn = &rn_buf;
+    int rc = 0;
     if (rc == 0) rc = fs_resolve(t, ofd, op, 0, ro);
     if (rc == 0) rc = fs_resolve(t, nfd, np, FS_R_CREATE, rn);
     if (rc == 0 && ro->mnt != rn->mnt) rc = -LX_EXDEV;
@@ -164,8 +164,7 @@ static int64_t do_renameat2(lkd_task *t, int ofd, uint64_t opg, int nfd, uint64_
         int hr = hf ? renamex_np(ro->host, rn->host, hf) : rename(ro->host, rn->host);
         if (hr < 0) rc = (int)LKD_HOST_ERR();
     }
-    free(ro);
-    free(rn);
+    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 LKD_SYSCALL(rename) { return do_renameat2(t, LX_AT_FDCWD, LKD_ARGP(0), LX_AT_FDCWD, LKD_ARGP(1), 0); }
@@ -187,9 +186,9 @@ static int64_t do_linkat(lkd_task *t, int ofd, uint64_t opg, int nfd, uint64_t n
     }
     n = get_path_arg(npg, np);
     if (n < 0) return n;
-    struct fs_res *ro = malloc(sizeof *ro), *rn = malloc(sizeof *rn);
-    int rc = (!ro || !rn) ? -LX_ENOMEM : 0;
-    if (rc == 0) rc = fs_resolve(t, ofd, op, (flags & LX_AT_SYMLINK_FOLLOW) ? FS_R_FOLLOW | FS_R_NOMAGIC : 0, ro);
+    struct fs_res ro_buf, rn_buf;
+    struct fs_res *ro = &ro_buf, *rn = &rn_buf;
+    int rc = fs_resolve(t, ofd, op, (flags & LX_AT_SYMLINK_FOLLOW) ? FS_R_FOLLOW | FS_R_NOMAGIC : 0, ro);
     if (rc == 0) rc = fs_resolve(t, nfd, np, FS_R_CREATE, rn);
     if (rc == 0 && rn->exists) rc = -LX_EEXIST;
     if (rc == 0 && rn->trailing_slash) rc = -LX_ENOENT;
@@ -197,8 +196,6 @@ static int64_t do_linkat(lkd_task *t, int ofd, uint64_t opg, int nfd, uint64_t n
     if (rc == 0 && LX_S_ISDIR(fs_res_mode(ro))) rc = -LX_EPERM;
     if (rc == 0) rc = ns_writable(rn, 1);
     if (rc == 0 && linkat(AT_FDCWD, ro->host, AT_FDCWD, rn->host, 0) < 0) rc = (int)LKD_HOST_ERR();
-    free(ro);
-    free(rn);
     return rc;
 }
 LKD_SYSCALL(link) { return do_linkat(t, LX_AT_FDCWD, LKD_ARGP(0), LX_AT_FDCWD, LKD_ARGP(1), 0); }
@@ -212,14 +209,14 @@ static int64_t do_symlinkat(lkd_task *t, uint64_t tg, int nfd, uint64_t npg)
     if (n < 0) return n;
     n = get_path_arg(npg, np);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, nfd, np, FS_R_CREATE, r);
     if (rc == 0 && (r->exists || dotty(np))) rc = -LX_EEXIST;
     if (rc == 0 && r->trailing_slash) rc = -LX_ENOENT;
     if (rc == 0) rc = ns_writable(r, 1);
     if (rc == 0 && symlink(target, r->host) < 0) rc = (int)LKD_HOST_ERR();
-    free(r);
+    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 LKD_SYSCALL(symlink) { return do_symlinkat(t, LKD_ARGP(0), LX_AT_FDCWD, LKD_ARGP(1)); }
@@ -241,8 +238,8 @@ static int64_t do_mknodat(lkd_task *t, int dirfd, uint64_t pg, uint32_t mode, ui
     char path[LX_PATH_MAX];
     int n = get_path_arg(pg, path);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, path, FS_R_CREATE, r);
     if (rc == 0 && (r->exists || dotty(path))) rc = -LX_EEXIST;
     if (rc == 0) rc = ns_writable(r, 1);
@@ -256,7 +253,6 @@ static int64_t do_mknodat(lkd_task *t, int dirfd, uint64_t pg, uint32_t mode, ui
         else hr = mknod(r->host, (mode_t)type | perm, lkd_dev_from_linux(dev));
         if (hr < 0) rc = (int)LKD_HOST_ERR();
     }
-    free(r);
     return rc;
 }
 LKD_SYSCALL(mknod) { return do_mknodat(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1), LKD_ARGU(2)); }
@@ -303,8 +299,8 @@ static int obj_host(lkd_fdobj *o, const char **path)
 static int64_t do_chmod(lkd_task *t, int dirfd, uint64_t pg, uint32_t mode, int flags)
 {
     if (flags & ~(LX_AT_SYMLINK_NOFOLLOW | LX_AT_EMPTY_PATH)) return -LX_EINVAL;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     lkd_fdobj *o;
     int rc = attr_target(t, dirfd, pg, flags, 0, r, &o);
     mode_t m = (mode_t)(mode & 07777);
@@ -323,7 +319,6 @@ static int64_t do_chmod(lkd_task *t, int dirfd, uint64_t pg, uint32_t mode, int 
         if (rc == 0 && LX_S_ISLNK(fs_res_mode(r))) rc = -LX_EOPNOTSUPP;   /* fchmodat2 AT_SYMLINK_NOFOLLOW on a link */
         if (rc == 0 && fchmodat(AT_FDCWD, r->host, m, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
     }
-    free(r);
     return rc;
 }
 LKD_SYSCALL(chmod) { return do_chmod(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1), 0); }
@@ -361,8 +356,8 @@ static int64_t do_chown(lkd_task *t, int dirfd, uint64_t pg, uint32_t uid, uint3
         lkd_fdobj_put(o);
         return rc;
     }
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     lkd_fdobj *o;
     rc = attr_target(t, dirfd, pg, flags, 0, r, &o);
     if (rc == 0 && o) {
@@ -378,7 +373,6 @@ static int64_t do_chown(lkd_task *t, int dirfd, uint64_t pg, uint32_t uid, uint3
         rc = attr_writable(r);
         if (rc == 0 && fchownat(AT_FDCWD, r->host, hu, hg, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
     }
-    free(r);
     return rc;
 }
 LKD_SYSCALL(chown) { return do_chown(t, LX_AT_FDCWD, LKD_ARGP(0), LKD_ARGUI(1), LKD_ARGUI(2), 0, 0); }
@@ -395,14 +389,13 @@ LKD_SYSCALL(truncate)
     char path[LX_PATH_MAX];
     int n = get_path_arg(LKD_ARGP(0), path);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, LX_AT_FDCWD, path, FS_R_FOLLOW | FS_R_NOMAGIC, r);
     if (rc == 0 && LX_S_ISDIR(fs_res_mode(r))) rc = -LX_EISDIR;
     else if (rc == 0 && !LX_S_ISREG(fs_res_mode(r))) rc = -LX_EINVAL;
     if (rc == 0) rc = attr_writable(r);
     if (rc == 0 && truncate(r->host, len) < 0) rc = (int)LKD_HOST_ERR();
-    free(r);
     return rc;
 }
 
@@ -422,8 +415,8 @@ static int64_t do_utimens(lkd_task *t, int dirfd, uint64_t pg, const struct lx_t
         }
         hp = h;
     }
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     lkd_fdobj *o;
     int rc = attr_target(t, dirfd, pg, flags, null_is_fd, r, &o);
     if (rc == 0 && o) {
@@ -439,7 +432,6 @@ static int64_t do_utimens(lkd_task *t, int dirfd, uint64_t pg, const struct lx_t
         rc = attr_writable(r);
         if (rc == 0 && utimensat(AT_FDCWD, r->host, hp, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
     }
-    free(r);
     return rc;
 }
 

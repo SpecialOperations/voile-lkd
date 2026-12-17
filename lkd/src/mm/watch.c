@@ -34,6 +34,7 @@
 #include "lkd_mm_watch.h"
 
 static _Atomic uint64_t *wbits;
+static _Atomic uint64_t *vbits;
 static uint64_t wbits_bytes;
 static pthread_mutex_t wlk;
 static int wlk_ready;
@@ -69,12 +70,19 @@ static void *bitmap_map(void *at)
 int mm_watch_init(void)
 {
     if (!wlk_ready) wlk_init();
-    if (wbits) return 0;
+    if (wbits && vbits) return 0;
     uint64_t pages = mm_win.size / mm_hps;
     wbits_bytes = HP_UP(((pages + 63) / 64) * 8);
     void *p = bitmap_map(NULL);
     if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
+    void *vp = bitmap_map(NULL);
+    if (vp == MAP_FAILED) {
+        int err = (int)LKD_HOST_ERR();
+        munmap(p, wbits_bytes);
+        return err;
+    }
     wbits = p;
+    vbits = vp;
     return 0;
 }
 
@@ -101,42 +109,35 @@ int mm_unwatch_bit(uint64_t p)
     return (atomic_fetch_and(&wbits[i >> 6], ~m) & m) != 0;
 }
 
-/* Clear the watch of host pages [p, q), any size: whole bitmap pages (16 KiB of bitmap = 2 GiB of guest
- * space) are replaced by fresh zero memory, the edges are cleared word by word without touching words
- * that are already zero (an untouched bitmap page stays unallocated). */
-void mm_unwatch_range(uint64_t p, uint64_t q)
+static void bitmap_clear_range(_Atomic uint64_t *bits, uint64_t p, uint64_t q)
 {
-    if (!wbits || p >= q) return;
-    if (p < mm_win.g_lo) p = mm_win.g_lo;
-    if (q > mm_win.g_hi) q = mm_win.g_hi;
-    if (p >= q) return;
+    if (!bits || p >= q) return;
     uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
     const uint64_t bpp = mm_hps * 8; /* bits per bitmap page */
     while (i < n) {
         if ((i & (bpp - 1)) == 0 && n - i >= bpp) {
             uint64_t k = (n - i) / bpp * bpp;
-            mmap((char *)wbits + i / 8, k / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            mmap((char *)bits + i / 8, k / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
             i += k;
             continue;
         }
         if ((i & 63) == 0 && n - i >= 64) {
-            if (atomic_load(&wbits[i >> 6])) atomic_store(&wbits[i >> 6], 0);
+            if (atomic_load(&bits[i >> 6])) atomic_store(&bits[i >> 6], 0);
             i += 64;
             continue;
         }
         uint64_t m = 1ull << (i & 63);
-        if (atomic_load(&wbits[i >> 6]) & m) atomic_fetch_and(&wbits[i >> 6], ~m);
+        if (atomic_load(&bits[i >> 6]) & m) atomic_fetch_and(&bits[i >> 6], ~m);
         i++;
     }
 }
 
-/* First watched host page in [p, q), or q. Zero words are skipped 64 pages at a time. */
-uint64_t mm_next_watched(uint64_t p, uint64_t q)
+static uint64_t bitmap_next_set(_Atomic uint64_t *bits, uint64_t p, uint64_t q)
 {
-    if (!wbits || p >= q) return q;
+    if (!bits || p >= q) return q;
     uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
     while (i < n) {
-        uint64_t w = atomic_load_explicit(&wbits[i >> 6], memory_order_acquire) >> (i & 63);
+        uint64_t w = atomic_load_explicit(&bits[i >> 6], memory_order_acquire) >> (i & 63);
         if (!w) { i = (i | 63) + 1; continue; }
         i += (uint64_t)__builtin_ctzll(w);
         break;
@@ -146,10 +147,28 @@ uint64_t mm_next_watched(uint64_t p, uint64_t q)
     return r < q ? r : q;
 }
 
-/* Drop every watch (fork child, exec): a fresh zero bitmap at the same address. */
+/* Clear watch and validation bits of host pages [p, q). */
+void mm_unwatch_range(uint64_t p, uint64_t q)
+{
+    if (p >= q) return;
+    if (p < mm_win.g_lo) p = mm_win.g_lo;
+    if (q > mm_win.g_hi) q = mm_win.g_hi;
+    if (p >= q) return;
+    bitmap_clear_range(wbits, p, q);
+    bitmap_clear_range(vbits, p, q);
+}
+
+/* First watched host page in [p, q), or q. Zero words are skipped 64 pages at a time. */
+uint64_t mm_next_watched(uint64_t p, uint64_t q) { return bitmap_next_set(wbits, p, q); }
+
+/* First SMC-validated host page in [p, q), or q. */
+uint64_t mm_next_validated(uint64_t p, uint64_t q) { return bitmap_next_set(vbits, p, q); }
+
+/* Drop every watch and validation bit (fork child, exec): fresh zero bitmaps at the same addresses. */
 void mm_watch_clear_all(void)
 {
     if (wbits) bitmap_map((void *)wbits);
+    if (vbits) bitmap_map((void *)vbits);
 }
 
 static lkd_mm *cur_mm(void)
@@ -294,6 +313,7 @@ int lkd_mm_watch_code(uint64_t gva, uint64_t len)
     if (!len) return 0;
     uint64_t end = gva + len;
     if (end < gva || !in_window(gva) || end > mm_win.g_hi) return -LX_EFAULT;
+    atomic_store_explicit(&mm->watch_active, 1, memory_order_release);
     uint64_t p0 = HP_DOWN(gva), pe = HP_UP(end);
     int all = 1;
     for (uint64_t p = p0; p < pe && all; p += mm_hps) all = mm_watched(p);
@@ -608,6 +628,27 @@ void lkd_mm_guard_close(uint64_t page)
     mm_watch_lock();
     mm_host_protect(page, mm_hps, wanted_prot(mm, page));
     mm_watch_unlock();
+}
+
+void lkd_mm_note_validated(uint64_t gva)
+{
+    if (!vbits || !in_window(gva)) return;
+    uint64_t p = HP_DOWN(gva);
+    uint64_t i = idx(p), m = 1ull << (i & 63);
+    atomic_fetch_or_explicit(&vbits[i >> 6], m, memory_order_release);
+    lkd_mm *mm = cur_mm();
+    if (mm) atomic_store_explicit(&mm->watch_active, 1, memory_order_release);
+}
+
+int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e)
+{
+    if (s >= e) return 0;
+    if (!mm || !atomic_load_explicit(&mm->watch_active, memory_order_acquire)) return 1;
+    uint64_t p0 = HP_DOWN(s), pe = HP_UP(e);
+    if (p0 < mm_win.g_lo) p0 = mm_win.g_lo;
+    if (pe > mm_win.g_hi) pe = mm_win.g_hi;
+    if (p0 >= pe) return 0;
+    return mm_next_watched(p0, pe) < pe || mm_next_validated(p0, pe) < pe;
 }
 
 void lkd_mm_guard_close_all(void)

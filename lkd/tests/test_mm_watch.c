@@ -424,6 +424,44 @@ LT_TEST(late_view_of_a_large_object)
     down();
 }
 
+LT_TEST(watched_only_jit_invalidation)
+{
+    up();
+    int64_t watched = MMAP(0, 0x8000, RX | LX_PROT_WRITE, PA);
+    uint64_t wp = HP_UP((uint64_t)watched);
+    LT_EQ(lkd_mm_watch_code(wp, 0x10), 0);
+
+    /* Unwatched RX mapping/protect/unmap while watch_active=1 must skip global invalidation. */
+    int n0 = fake_invalidate_count;
+    int64_t unwatched = MMAP(0, 0x8000, RX, PA);
+    uint64_t upg = HP_UP((uint64_t)unwatched);
+    LT_EQ(fake_invalidate_count, n0);
+    LT_EQ(sc(LKD_NR_mprotect, upg, 0x4000, RW, 0, 0, 0), 0);
+    LT_EQ(fake_invalidate_count, n0);
+    LT_EQ(sc(LKD_NR_munmap, (uint64_t)unwatched, 0x8000, 0, 0, 0, 0), 0);
+    LT_EQ(fake_invalidate_count, n0);
+
+    /* Watched page mprotect(RX->RW) must invalidate; munmap of watched RX page also invalidates. */
+    LT_EQ(sc(LKD_NR_mprotect, wp, 0x4000, RW, 0, 0, 0), 0);
+    LT_CHECK(fake_invalidate_count > n0);
+    LT_EQ(sc(LKD_NR_munmap, (uint64_t)watched, 0x8000, 0, 0, 0, 0), 0);
+    int64_t watched2 = MMAP(0, 0x8000, RX | LX_PROT_WRITE, PA);
+    uint64_t wp2 = HP_UP((uint64_t)watched2);
+    LT_EQ(lkd_mm_watch_code(wp2, 0x10), 0);
+    int n1 = fake_invalidate_count;
+    LT_EQ(sc(LKD_NR_munmap, (uint64_t)watched2, 0x8000, 0, 0, 0, 0), 0);
+    LT_CHECK(fake_invalidate_count > n1);
+
+    /* SMC-validated page (marked via lkd_mm_note_validated) also triggers invalidation on unmap. */
+    int64_t val = MMAP(0, 0x8000, RX, PA);
+    uint64_t vp = HP_UP((uint64_t)val);
+    lkd_mm_note_validated(vp);
+    int n2 = fake_invalidate_count;
+    LT_EQ(sc(LKD_NR_munmap, (uint64_t)val, 0x8000, 0, 0, 0, 0), 0);
+    LT_CHECK(fake_invalidate_count > n2);
+    down();
+}
+
 int main(void)
 {
     LT_RUN(watch_then_store);
@@ -437,5 +475,6 @@ int main(void)
     LT_RUN(mprotect_keeps_munmap_drops);
     LT_RUN(shared_mapping_and_madvise);
     LT_RUN(fork_child_has_no_watch);
+    LT_RUN(watched_only_jit_invalidation);
     return lt_finish();
 }

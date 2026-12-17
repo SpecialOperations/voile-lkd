@@ -552,10 +552,9 @@ LKD_SYSCALL(name_to_handle_at)
     if (n < 0) return n;
     if (n == 0 && !(flags & LX_AT_EMPTY_PATH)) return -LX_ENOENT;
     if (n > 0) {
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, LKD_ARGI(0), path, (flags & LX_AT_SYMLINK_FOLLOW) ? FS_R_FOLLOW | FS_R_NOMAGIC : 0, r);
-        free(r);
         if (rc < 0) return rc;
     }
     return -LX_EOPNOTSUPP;
