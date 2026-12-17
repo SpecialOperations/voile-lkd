@@ -816,6 +816,11 @@ LT_TEST(single_with_alert_and_dead_waiter_reap)
     uint32_t m = 0, s = 0;
     LT_EQ(read2(ev, EVENT_READ, &m, &s), 0);
     LT_EQ(s, 1);
+    /* Surviving NT_EVENT must resume lock-free uncontended WAIT_ANY/SET cleanly after dead-waiter reap. */
+    LT_EQ(wait_any(&ev, 1, 1, &idx), 0);
+    LT_EQ(idx, 0);
+    LT_EQ(read2(ev, EVENT_READ, &m, &s), 0);
+    LT_EQ(s, 0);
 
     SC(T, close, (uint64_t)ev);
     SC(T, close, (uint64_t)alert);

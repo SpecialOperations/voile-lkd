@@ -491,13 +491,19 @@ static uint32_t waiter_alloc_locked(void)
 static void waiter_unlink_and_free_meta_held(uint32_t wi)
 {
     struct nt_waiter *w = waiter(wi);
-    for (uint32_t k = 0; k < w->nlinks; k++) {
+    uint32_t nlinks = w->nlinks;
+    if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
+    for (uint32_t k = 0; k < nlinks; k++) {
         uint32_t slot = w->links[k].slot;
+        if (!slot || slot > NT_OBJS) continue;
         struct nt_obj *o = obj(slot);
+        int was = ev_slow_enter(o);
         wlink_remove(slot, link_id(wi, k));
         if (o->nwait) o->nwait--;
         if ((w->links[k].flags & NT_WLINK_ALL) && o->nwait_all) o->nwait_all--;
         slot_put_locked(slot);
+        if (!was && atomic_load_explicit(&o->type, memory_order_relaxed) == NT_EVENT && o->refs > 0)
+            ev_slow_exit(o);
     }
     w->nlinks = 0;
     w->used = 0;
@@ -507,43 +513,50 @@ static void waiter_unlink_and_free_meta_held(uint32_t wi)
 static void waiter_unlink_and_free_locked(uint32_t wi)
 {
     struct nt_waiter *w = waiter(wi);
-    for (uint32_t k = 0; k < w->nlinks; k++) {
+    uint32_t nlinks = w->nlinks;
+    if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
+    for (uint32_t k = 0; k < nlinks; k++) {
         uint32_t slot = w->links[k].slot;
+        if (!slot || slot > NT_OBJS) continue;
         struct nt_obj *o = obj(slot);
         wlink_remove(slot, link_id(wi, k));
         if (o->nwait) o->nwait--;
         if ((w->links[k].flags & NT_WLINK_ALL) && o->nwait_all) o->nwait_all--;
     }
     meta_lock();
-    for (uint32_t k = 0; k < w->nlinks; k++)
-        slot_put_locked(w->links[k].slot);
+    for (uint32_t k = 0; k < nlinks; k++) {
+        uint32_t slot = w->links[k].slot;
+        if (slot && slot <= NT_OBJS) slot_put_locked(slot);
+    }
     w->nlinks = 0;
     w->used = 0;
     meta_unlock();
 }
 
-/* Reap a dead cross-process waiter with ZERO spinlocks held by caller. */
+/* Reap a dead cross-process waiter regardless of w->done (ZERO spinlocks held by caller). */
 static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
 {
     uint32_t slots[NT_LINKS_PER_W];
     uint32_t nlinks = 0;
     meta_lock();
     struct nt_waiter *w = waiter(wi);
-    if (!w->used || w->pid != dead_pid || atomic_load_explicit(&w->done, memory_order_acquire)) {
+    if (!w->used || w->pid != dead_pid) {
         meta_unlock();
         return;
     }
     nlinks = w->nlinks;
     if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
-    for (uint32_t k = 0; k < nlinks; k++) slots[k] = w->links[k].slot;
+    for (uint32_t k = 0; k < nlinks; k++) {
+        slots[k] = w->links[k].slot;
+        if (!slots[k] || slots[k] > NT_OBJS) { nlinks = 0; break; }
+    }
     meta_unlock();
     if (!nlinks) return;
 
     uint32_t wb[NT_BUCKETS], wnb = 0;
     for (uint32_t k = 0; k < nlinks; k++) bucket_insert(wb, &wnb, bucket_idx(slots[k]));
     buckets_lock(wb, wnb);
-    if (!w->used || w->pid != dead_pid || atomic_load_explicit(&w->done, memory_order_acquire) ||
-        w->nlinks != nlinks) {
+    if (!w->used || w->pid != dead_pid || w->nlinks != nlinks) {
         buckets_unlock(wb, wnb);
         return;
     }
@@ -558,10 +571,22 @@ static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
     waiter_unlink_and_free_locked(wi);
     for (uint32_t k = 0; k < nlinks; k++) {
         struct nt_obj *o = obj(slots[k]);
-        if (!was[k] && atomic_load_explicit(&o->type, memory_order_relaxed) == NT_EVENT)
+        if (!was[k] && atomic_load_explicit(&o->type, memory_order_relaxed) == NT_EVENT && o->refs > 0)
             ev_slow_exit(o);
     }
     buckets_unlock(wb, wnb);
+}
+
+/* Reap every waiter owned by a confirmed-dead PID in one pass (ZERO locks held). */
+static void reap_dead_pid(int32_t dead_pid)
+{
+    for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
+        meta_lock();
+        struct nt_waiter *w = waiter(wi);
+        int match = w->used && w->pid == dead_pid;
+        meta_unlock();
+        if (match) reap_dead_waiter(wi, dead_pid);
+    }
 }
 
 /* Scan for dead waiters across the table when waiter_alloc_locked() runs out of slots (ZERO locks held). */
@@ -571,11 +596,11 @@ static void reap_dead_waiters_unlocked(void)
     for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
         meta_lock();
         struct nt_waiter *w = waiter(wi);
-        int used = w->used && !atomic_load_explicit(&w->done, memory_order_relaxed);
+        int used = w->used;
         int32_t pid = w->pid;
         meta_unlock();
         if (used && pid && pid != me && kill((pid_t)pid, 0) < 0 && errno == ESRCH)
-            reap_dead_waiter(wi, pid);
+            reap_dead_pid(pid);
     }
 }
 
@@ -975,8 +1000,32 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
         }
         meta_lock();
         wi = waiter_alloc_locked();
+        if (wi) {
+            struct nt_waiter *w = waiter(wi);
+            w->all = (uint32_t)all;
+            w->count = a.count;
+            w->alert = alert;
+            w->owner = a.owner;
+            w->pid = (int32_t)getpid();
+            w->sleeper = sig_shared_sleeper_index(sl);
+            for (uint32_t i = 0; i < a.count; i++) w->obj[i] = s[i];
+            for (uint32_t k = 0; k < nu; k++) {
+                struct nt_wlink *lk = &w->links[k];
+                lk->slot = us[k].slot;
+                lk->pos = us[k].pos;
+                lk->flags = us[k].flags;
+                lk->prev = lk->next = 0;
+                wlink_append(us[k].slot, link_id(wi, k));
+                struct nt_obj *ok = obj(us[k].slot);
+                ok->nwait++;
+                ok->refs++;
+                if (lk->flags & NT_WLINK_ALL) ok->nwait_all++;
+            }
+            w->nlinks = nu;
+            meta_unlock();
+            break;
+        }
         meta_unlock();
-        if (wi) break;
         for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
         buckets_unlock(b, nb);
         if (reap_try == 0) reap_dead_waiters_unlocked();
@@ -984,26 +1033,6 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
     if (!wi) { sig_shared_sleeper_put(sl); return -LX_ENOMEM; }
 
     struct nt_waiter *w = waiter(wi);
-    w->all = (uint32_t)all;
-    w->count = a.count;
-    w->alert = alert;
-    w->owner = a.owner;
-    w->pid = (int32_t)getpid();
-    w->sleeper = sig_shared_sleeper_index(sl);
-    w->nlinks = nu;
-    for (uint32_t i = 0; i < a.count; i++) w->obj[i] = s[i];
-    for (uint32_t k = 0; k < nu; k++) {
-        struct nt_wlink *lk = &w->links[k];
-        lk->slot = us[k].slot;
-        lk->pos = us[k].pos;
-        lk->flags = us[k].flags;
-        lk->prev = lk->next = 0;
-        wlink_append(us[k].slot, link_id(wi, k));
-        struct nt_obj *ok = obj(us[k].slot);
-        ok->nwait++;
-        ok->refs++;
-        if (lk->flags & NT_WLINK_ALL) ok->nwait_all++;
-    }
     for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
     buckets_unlock(b, nb);
 
@@ -1114,7 +1143,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
     uint32_t nheld = 1;
     held_b[0] = bucket_idx(f->slot);
 
-    int32_t verified_pids[32];
+    int32_t verified_pids[NT_WAITERS];
     int nverified = 0;
     int32_t me = (int32_t)getpid();
     int64_t ret = 0;
@@ -1125,7 +1154,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
         if (!o) { buckets_unlock(held_b, nheld); return -LX_EINVAL; }
 
         if (may_wake && o->nwait > 0) {
-            struct { uint32_t wi; int32_t pid; } probes[8];
+            int32_t probes[8];
             int nprobes = 0;
             uint32_t need_b[NT_BUCKETS], nneed = nheld;
             memcpy(need_b, held_b, nheld * sizeof held_b[0]);
@@ -1135,29 +1164,31 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
                 struct nt_wlink *l = link_ptr(lid);
                 uint32_t wi = link_wi(lid);
                 struct nt_waiter *w = waiter(wi);
-                if (atomic_load_explicit(&w->done, memory_order_relaxed)) continue;
-                if (w->pid && w->pid != me && nprobes < 8 && nverified < 32) {
+                int32_t wpid = w->pid;
+                if (wpid && wpid != me && nprobes < 8) {
                     int seen = 0;
                     for (int i = 0; i < nverified && !seen; i++)
-                        if (verified_pids[i] == w->pid) seen = 1;
+                        if (verified_pids[i] == wpid) seen = 1;
                     for (int i = 0; i < nprobes && !seen; i++)
-                        if (probes[i].pid == w->pid) seen = 1;
-                    if (!seen) { probes[nprobes].wi = wi; probes[nprobes].pid = w->pid; nprobes++; }
+                        if (probes[i] == wpid) seen = 1;
+                    if (!seen) probes[nprobes++] = wpid;
                 }
+                if (atomic_load_explicit(&w->done, memory_order_relaxed)) continue;
                 if ((l->flags & NT_WLINK_ALL) && nneed < NT_BUCKETS) {
                     for (uint32_t i = 0; i < w->count; i++)
                         if (bucket_insert(need_b, &nneed, bucket_idx(w->obj[i]))) expanded = 1;
                 }
             }
 
-            /* Never call kill() while holding any spinlock: unlock first, probe/reap, then retry. */
-            if (nprobes > 0 || (expanded && tries < 16)) {
+            /* Never call kill() while holding any spinlock: unlock first, probe/reap, then retry.
+             * Also never fall through to wake_all_on_obj while expanded != 0. */
+            if (nprobes > 0 || expanded) {
                 buckets_unlock(held_b, nheld);
                 for (int i = 0; i < nprobes; i++) {
-                    if (kill((pid_t)probes[i].pid, 0) < 0 && errno == ESRCH) {
-                        reap_dead_waiter(probes[i].wi, probes[i].pid);
-                    } else if (nverified < 32) {
-                        verified_pids[nverified++] = probes[i].pid;
+                    if (kill((pid_t)probes[i], 0) < 0 && errno == ESRCH) {
+                        reap_dead_pid(probes[i]);
+                    } else if (nverified < (int)NT_WAITERS) {
+                        verified_pids[nverified++] = probes[i];
                     }
                 }
                 if (expanded) {
