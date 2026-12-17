@@ -159,6 +159,11 @@ LT_TEST(madvise_semantics)
     LT_ERRNO(MADV(s, 0x1000, LX_MADV_FREE), LX_EINVAL);
     LT_EQ(MADV(a, 0x1000, LX_MADV_WIPEONFORK), 0);
     LT_EQ(MADV(a, 0x1000, LX_MADV_DONTFORK), 0);
+    memset(H(hp), 0x3a, 0x4000);
+    LT_EQ(MADV(hp, 0x4000, LX_MADV_COLD), 0);
+    LT_EQ(MADV(hp, 0x4000, LX_MADV_PAGEOUT), 0);
+    LT_EQ(H(hp)[0], 0x3a);
+    LT_EQ(H(hp)[0x3fff], 0x3a);
     LT_EQ(MADV(a, 0x8000, LX_MADV_FREE), 0);
     /* MADV_REMOVE on shared anonymous memory punches a hole: zeros */
     H(s)[5] = 1;
@@ -177,6 +182,8 @@ LT_TEST(madvise_semantics)
     /* DONTNEED on a locked mapping: EINVAL (madvise_dontneed_free_valid_vma) */
     LT_EQ(sc(LKD_NR_mlock, r, 0x1000, 0, 0, 0, 0), 0);
     LT_ERRNO(MADV(r, 0x1000, LX_MADV_DONTNEED), LX_EINVAL);
+    LT_ERRNO(MADV(r, 0x1000, LX_MADV_COLD), LX_EINVAL);
+    LT_ERRNO(MADV(r, 0x1000, LX_MADV_PAGEOUT), LX_EINVAL);
     LT_EQ(MADV(r, 0x1000, LX_MADV_DONTNEED_LOCKED), 0);
     down();
 }

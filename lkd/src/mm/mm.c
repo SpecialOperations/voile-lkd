@@ -553,7 +553,20 @@ int mm_discard_range(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e)
         uint64_t data = v->bk->file_size > off ? v->bk->file_size - off : 0;
         fill_end = is + (data < ie - is ? HP_UP(data) : ie - is);
         if (fill_end > ie) fill_end = ie;
-        if (fill_end > is && !(r = mm_temp_access(mm, is, fill_end, 1))) r = mm_fill(mm, v, is, fill_end);
+        if (fill_end > is) {
+            int can_remap = !(v->vflags & VF_HOSTSHARED) && v->bk->host_fd >= 0 &&
+                            (((v->pgoff + v->bk->hbias) - v->start) & (mm_hps - 1)) == 0;
+            if (can_remap) {
+                void *m = mmap(mm_h(is), fill_end - is, mm_host_prot_of(v->prot),
+                               MAP_PRIVATE | MAP_FIXED, v->bk->host_fd,
+                               (off_t)(off + v->bk->hbias));
+                if (m == MAP_FAILED) {
+                    if (!(r = mm_temp_access(mm, is, fill_end, 1))) r = mm_fill(mm, v, is, fill_end);
+                }
+            } else if (!(r = mm_temp_access(mm, is, fill_end, 1))) {
+                r = mm_fill(mm, v, is, fill_end);
+            }
+        }
     }
     if (!r && fill_end < ie) r = mm_host_reset(fill_end, ie - fill_end);
     return r;

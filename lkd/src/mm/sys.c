@@ -2,6 +2,7 @@
  * and the public mapping entry points of mm.h. Owner: mm. Error orders follow Linux v6.12:
  * mm/mmap.c do_mmap, mm/mprotect.c do_mprotect_pkey, mm/madvise.c do_madvise, mm/mincore.c,
  * mm/msync.c, mm/mlock.c, arch/x86/kernel/sys_x86_64.c. */
+#include <malloc/malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -292,6 +293,7 @@ int lkd_mm_unmap(lkd_mm *mm, uint64_t addr, uint64_t len)
     int r = mm_unmap_locked(mm, addr, end, &iv);
     mm_unlock(mm);
     mm_inval_flush(&iv);
+    if (r == 0 && (end - addr) >= (64ull << 20)) (void)malloc_zone_pressure_relief(NULL, 0);
     return r;
 }
 
@@ -444,6 +446,15 @@ static int populate(mm_vma *v, uint64_t s, uint64_t e, int write)
     return 0;
 }
 
+static void madv_free_range(uint64_t run, uint64_t end)
+{
+    size_t len = (size_t)(end - run);
+#ifdef MADV_FREE_REUSABLE
+    if (madvise(mm_h(run), len, MADV_FREE_REUSABLE) == 0) return;
+#endif
+    (void)madvise(mm_h(run), len, MADV_FREE);
+}
+
 static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t e, int b, struct mm_inval *iv)
 {
     int locked = (v->vflags & VF_LOCKED) != 0;
@@ -465,11 +476,11 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t 
                 uint64_t run = is;
                 for (uint64_t p = is; p < ie; p += mm_hps) {
                     if (mm_watched(p)) {
-                        if (run < p) (void)madvise(mm_h(run), p - run, MADV_FREE);
+                        if (run < p) madv_free_range(run, p);
                         run = p + mm_hps;
                     }
                 }
-                if (run < ie) (void)madvise(mm_h(run), ie - run, MADV_FREE);
+                if (run < ie) madv_free_range(run, ie);
                 mm_watch_unlock();
             }
         }
@@ -494,7 +505,16 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t 
     case LX_MADV_SEQUENTIAL: set_flags(mm, s, e, VF_SEQ, VF_RANDOM); return 0;
     case LX_MADV_COLD:
     case LX_MADV_PAGEOUT:
-        return locked ? -LX_EINVAL : 0;
+        if (locked) return -LX_EINVAL;
+        if (!(v->vflags & VF_HOSTSHARED)) {
+            uint64_t is = HP_UP(s), ie = HP_DOWN(e);
+            if (is < ie) {
+#ifdef MADV_PAGEOUT
+                (void)madvise(mm_h(is), ie - is, MADV_PAGEOUT);
+#endif
+            }
+        }
+        return 0;
     case LX_MADV_DONTFORK: set_flags(mm, s, e, VF_DONTFORK, 0); return 0;
     case LX_MADV_DOFORK: set_flags(mm, s, e, 0, VF_DONTFORK); return 0;
     case LX_MADV_WIPEONFORK:
