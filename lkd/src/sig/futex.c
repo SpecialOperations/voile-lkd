@@ -50,7 +50,7 @@ struct fx_priv_sleeper {
 _Static_assert(sizeof(struct fx_priv_sleeper) == 64, "fx_priv_sleeper cache line");
 
 struct fx_entry {
-    uint32_t next, prev;     /* 1-based indices; 0 = none */
+    uint32_t next, prev;     /* 1-based indices (shared table); 0 = none */
     uint32_t bucket;
     _Atomic uint32_t used;
     uint8_t key_kind, pi, state, _p;
@@ -61,9 +61,27 @@ struct fx_entry {
     uint64_t uaddr;
     int32_t tid, host_pid;
     uint64_t sleeper;        /* private table: host pointer; shared table: sleeper index + 1 */
+    struct fx_entry *pnext, *pprev; /* private table direct links */
 };
 
-struct fx_bucket { _Atomic uint32_t lock; _Atomic uint32_t waiters; uint32_t head, tail, count; };
+struct fx_task_priv {
+    _Alignas(64) struct fx_sleeper s;
+    struct fx_entry e;
+};
+_Static_assert(sizeof(struct fx_task_priv) <= sizeof(((lkd_task *)0)->fx_priv_storage), "fx_priv_storage size");
+_Static_assert(_Alignof(struct fx_task_priv) <= 64, "fx_priv_storage alignment");
+
+struct fx_bucket {
+    _Alignas(64) union {
+        _Atomic uint32_t spin;
+        os_unfair_lock unfair;
+    } lock;
+    _Atomic uint32_t waiters;
+    uint32_t head, tail, count;        /* shared table (1-based index) */
+    struct fx_entry *phead, *ptail;    /* private table (direct pointers) */
+    uint64_t _pad[3];
+};
+_Static_assert(sizeof(struct fx_bucket) == 64, "fx_bucket cache line");
 
 struct fx_shm {
     struct fx_bucket b[FX_NB];
@@ -74,7 +92,6 @@ struct fx_shm {
 };
 
 struct fx_priv {
-    os_unfair_lock locks[FX_NB];
     struct fx_bucket b[FX_NB];
     os_unfair_lock alloc_lock;
     uint32_t ehint;
@@ -168,14 +185,14 @@ static void spin_unlock(_Atomic uint32_t *l) { atomic_store_explicit(l, 0, memor
 
 static void bucket_lock(struct fx_tab *T, uint32_t i)
 {
-    if (T->shared) spin_lock(&T->b[i].lock);
-    else os_unfair_lock_lock(&g_priv.locks[i]);
+    if (T->shared) spin_lock(&T->b[i].lock.spin);
+    else os_unfair_lock_lock(&T->b[i].lock.unfair);
 }
 
 static void bucket_unlock(struct fx_tab *T, uint32_t i)
 {
-    if (T->shared) spin_unlock(&T->b[i].lock);
-    else os_unfair_lock_unlock(&g_priv.locks[i]);
+    if (T->shared) spin_unlock(&T->b[i].lock.spin);
+    else os_unfair_lock_unlock(&T->b[i].lock.unfair);
 }
 
 /* Lock two buckets of possibly different tables in a global order (private before shared, then by
@@ -419,6 +436,30 @@ static void list_remove(struct fx_tab *T, uint32_t idx)
     hb_waiters_dec(T, e->bucket);
 }
 
+static void priv_list_append(struct fx_tab *T, uint32_t b, struct fx_entry *e)
+{
+    struct fx_bucket *bk = &T->b[b];
+    __atomic_store_n(&e->bucket, b, __ATOMIC_RELEASE);
+    e->pnext = NULL;
+    e->pprev = bk->ptail;
+    if (bk->ptail) bk->ptail->pnext = e;
+    else bk->phead = e;
+    bk->ptail = e;
+    bk->count++;
+}
+
+static void priv_list_remove(struct fx_tab *T, struct fx_entry *e)
+{
+    struct fx_bucket *bk = &T->b[e->bucket];
+    if (e->pprev) e->pprev->pnext = e->pnext;
+    else bk->phead = e->pnext;
+    if (e->pnext) e->pnext->pprev = e->pprev;
+    else bk->ptail = e->pprev;
+    e->pnext = e->pprev = NULL;
+    if (bk->count) bk->count--;
+    hb_waiters_dec(T, e->bucket);
+}
+
 static int key_match(const struct fx_entry *e, const struct lkd_futex_key *k)
 {
     return e->key_kind == k->kind && e->key_a == k->a && e->key_b == k->b;
@@ -429,20 +470,37 @@ static int key_match(const struct fx_entry *e, const struct lkd_futex_key *k)
 static int wake_locked(struct fx_tab *T, uint32_t b, const struct lkd_futex_key *k, int nr, uint32_t bitset, int use_bitset)
 {
     int ret = 0;
-    uint32_t i = T->b[b].head;
-    while (i) {
-        struct fx_entry *e = &T->e[i - 1];
-        uint32_t next = e->next;
+    if (T->shared) {
+        uint32_t i = T->b[b].head;
+        while (i) {
+            struct fx_entry *e = &T->e[i - 1];
+            uint32_t next = e->next;
+            if (key_match(e, k)) {
+                if (e->pi) return -LX_EINVAL;
+                if (!use_bitset || (e->bitset & bitset)) {
+                    list_remove(T, i);
+                    e->state = FXS_WOKEN;
+                    sleeper_wake(sleeper_of(T, e), e->vec + 1);
+                    if (++ret >= nr) break;
+                }
+            }
+            i = next;
+        }
+        return ret;
+    }
+    struct fx_entry *e = T->b[b].phead;
+    while (e) {
+        struct fx_entry *next = e->pnext;
         if (key_match(e, k)) {
             if (e->pi) return -LX_EINVAL;
             if (!use_bitset || (e->bitset & bitset)) {
-                list_remove(T, i);
+                priv_list_remove(T, e);
                 e->state = FXS_WOKEN;
                 sleeper_wake(sleeper_of(T, e), e->vec + 1);
                 if (++ret >= nr) break;
             }
         }
-        i = next;
+        e = next;
     }
     return ret;
 }
@@ -531,23 +589,25 @@ struct fx_w {
     uint32_t idx;
 };
 
-/* Remove entry idx of T whatever bucket requeue moved it to. Returns its state. */
-static int unqueue(struct fx_tab *T, uint32_t idx)
+/* Remove entry e of T whatever bucket requeue moved it to. Returns its state. */
+static int unqueue_entry(struct fx_tab *T, struct fx_entry *e, uint32_t idx)
 {
     for (;;) {
-        uint32_t b = __atomic_load_n(&T->e[idx - 1].bucket, __ATOMIC_ACQUIRE);
+        uint32_t b = __atomic_load_n(&e->bucket, __ATOMIC_ACQUIRE);
         bucket_lock(T, b);
-        if (T->e[idx - 1].bucket != b) { bucket_unlock(T, b); continue; }
-        int st = T->e[idx - 1].state;
-        if (st == FXS_QUEUED) list_remove(T, idx);
+        if (e->bucket != b) { bucket_unlock(T, b); continue; }
+        int st = e->state;
+        if (st == FXS_QUEUED) {
+            if (T->shared) list_remove(T, idx);
+            else priv_list_remove(T, e);
+        }
         bucket_unlock(T, b);
         return st;
     }
 }
 
-/* futex_wait_multiple: queue every futex, compare its value under its bucket lock, sleep. Returns the
- * index of a woken futex (>= 0), -EAGAIN, -ETIMEDOUT, -ERESTARTSYS (interrupted), -EFAULT, -EINVAL,
- * -ENOMEM. */
+/* futex_wait_multiple: fast-check values, queue every futex, re-verify under bucket lock, sleep.
+ * Returns the index of a woken futex (>= 0), -EAGAIN, -ETIMEDOUT, -ERESTARTSYS, -EFAULT, -EINVAL, -ENOMEM. */
 static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline, int clk)
 {
     int any_shared = 0;
@@ -559,7 +619,53 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline, 
         w[i].b = hash_key(&w[i].key);
         w[i].idx = 0;
         any_shared |= w[i].T->shared;
+        uint32_t cur;
+        int ge = get_word(w[i].uaddr, &cur);
+        if (ge < 0) return ge;
+        if (cur != w[i].val) return -LX_EAGAIN;
     }
+
+    if (n == 1 && !any_shared && t) {
+        struct fx_task_priv *tp = (struct fx_task_priv *)t->fx_priv_storage;
+        struct fx_sleeper *s = &tp->s;
+        struct fx_entry *e = &tp->e;
+        atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
+        s->host_pid = (int32_t)mypid();
+        s->tid = t->tid;
+        s->task = (uint64_t)(uintptr_t)t;
+
+        e->pi = 0;
+        e->key_kind = w[0].key.kind;
+        e->key_a = w[0].key.a;
+        e->key_b = w[0].key.b;
+        e->bitset = w[0].bitset;
+        e->vec = 0;
+        e->uaddr = w[0].uaddr;
+        e->tid = t->tid;
+        e->host_pid = (int32_t)mypid();
+        e->sleeper = (uint64_t)(uintptr_t)s;
+        e->state = FXS_QUEUED;
+        e->pnext = e->pprev = NULL;
+
+        hb_waiters_inc(w[0].T, w[0].b);
+        bucket_lock(w[0].T, w[0].b);
+        uint32_t cur;
+        int ge = get_word(w[0].uaddr, &cur);
+        if (ge < 0 || cur != w[0].val) {
+            hb_waiters_dec(w[0].T, w[0].b);
+            bucket_unlock(w[0].T, w[0].b);
+            return ge < 0 ? ge : -LX_EAGAIN;
+        }
+        priv_list_append(w[0].T, w[0].b, e);
+        bucket_unlock(w[0].T, w[0].b);
+
+        int r = fx_sleep(t, s, deadline, clk);
+        (void)unqueue_entry(w[0].T, e, 0);
+        uint32_t woke = (uint32_t)atomic_load(&s->word);
+        if (woke) return (int64_t)(woke - 1);
+        return r == 0 ? -LX_ETIMEDOUT : -LX_ERESTARTSYS;
+    }
+
     struct fx_sleeper *s;
     if (any_shared) {
         if (!shm_tab()) return -LX_ENOMEM;
@@ -600,7 +706,8 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline, 
             ret = ge < 0 ? ge : -LX_EAGAIN;
             break;
         }
-        list_append(w[i].T, w[i].b, idx);
+        if (w[i].T->shared) list_append(w[i].T, w[i].b, idx);
+        else priv_list_append(w[i].T, w[i].b, e);
         bucket_unlock(w[i].T, w[i].b);
         w[i].idx = idx;
         queued = i + 1;
@@ -608,7 +715,7 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline, 
     int r = 1;
     if (ret == 0) r = fx_sleep(t, s, deadline, clk);
     for (int i = 0; i < queued; i++) {
-        (void)unqueue(w[i].T, w[i].idx);
+        (void)unqueue_entry(w[i].T, &w[i].T->e[w[i].idx - 1], w[i].idx);
         entry_free(w[i].T, w[i].idx);
     }
     uint32_t woke = (uint32_t)atomic_load(&s->word);
@@ -737,29 +844,53 @@ static int64_t do_requeue(lkd_task *t, uint64_t u1, int ph1, uint64_t u2, int ph
         if (cur != *cmpval) { unlock2(T1, b1, T2, b2); return -LX_EAGAIN; }
     }
     int task_count = 0, ret = 0;
-    uint32_t i = T1->b[b1].head;
-    while (i) {
-        struct fx_entry *en = &T1->e[i - 1];
-        uint32_t next = en->next;
-        if (task_count - nr_wake >= nr_requeue) break;
-        if (key_match(en, &k1)) {
-            if (en->pi) { ret = -LX_EINVAL; break; }
-            if (++task_count <= nr_wake || T1 != T2) {
-                /* A move across tables would leave a private sleeper unreachable from other
-                 * processes: such a waiter is woken instead (a spurious wakeup futex users allow). */
-                list_remove(T1, i);
-                en->state = FXS_WOKEN;
-                sleeper_wake(sleeper_of(T1, en), en->vec + 1);
-            } else {
-                hb_waiters_inc(T2, b2);
-                list_remove(T1, i);
-                en->key_kind = k2.kind;
-                en->key_a = k2.a;
-                en->key_b = k2.b;
-                list_append(T2, b2, i);
+    if (T1->shared) {
+        uint32_t i = T1->b[b1].head;
+        while (i) {
+            struct fx_entry *en = &T1->e[i - 1];
+            uint32_t next = en->next;
+            if (task_count - nr_wake >= nr_requeue) break;
+            if (key_match(en, &k1)) {
+                if (en->pi) { ret = -LX_EINVAL; break; }
+                if (++task_count <= nr_wake || T1 != T2) {
+                    /* A move across tables would leave a private sleeper unreachable from other
+                     * processes: such a waiter is woken instead (a spurious wakeup futex users allow). */
+                    list_remove(T1, i);
+                    en->state = FXS_WOKEN;
+                    sleeper_wake(sleeper_of(T1, en), en->vec + 1);
+                } else {
+                    hb_waiters_inc(T2, b2);
+                    list_remove(T1, i);
+                    en->key_kind = k2.kind;
+                    en->key_a = k2.a;
+                    en->key_b = k2.b;
+                    list_append(T2, b2, i);
+                }
             }
+            i = next;
         }
-        i = next;
+    } else {
+        struct fx_entry *en = T1->b[b1].phead;
+        while (en) {
+            struct fx_entry *next = en->pnext;
+            if (task_count - nr_wake >= nr_requeue) break;
+            if (key_match(en, &k1)) {
+                if (en->pi) { ret = -LX_EINVAL; break; }
+                if (++task_count <= nr_wake || T1 != T2) {
+                    priv_list_remove(T1, en);
+                    en->state = FXS_WOKEN;
+                    sleeper_wake(sleeper_of(T1, en), en->vec + 1);
+                } else {
+                    hb_waiters_inc(T2, b2);
+                    priv_list_remove(T1, en);
+                    en->key_kind = k2.kind;
+                    en->key_a = k2.a;
+                    en->key_b = k2.b;
+                    priv_list_append(T2, b2, en);
+                }
+            }
+            en = next;
+        }
     }
     unlock2(T1, b1, T2, b2);
     return ret ? ret : task_count;
@@ -829,8 +960,13 @@ static int owner_alive(int32_t tid)
 
 static int has_pi_waiter(struct fx_tab *T, uint32_t b, const struct lkd_futex_key *k)
 {
-    for (uint32_t i = T->b[b].head; i; i = T->e[i - 1].next)
-        if (T->e[i - 1].pi && key_match(&T->e[i - 1], k)) return 1;
+    if (T->shared) {
+        for (uint32_t i = T->b[b].head; i; i = T->e[i - 1].next)
+            if (T->e[i - 1].pi && key_match(&T->e[i - 1], k)) return 1;
+        return 0;
+    }
+    for (struct fx_entry *e = T->b[b].phead; e; e = e->pnext)
+        if (e->pi && key_match(e, k)) return 1;
     return 0;
 }
 
@@ -903,12 +1039,16 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
         en->state = FXS_QUEUED;
         atomic_fetch_and_explicit(&s->word, 0xffffffff00000000ull, memory_order_relaxed);
         hb_waiters_inc(T, b);
-        list_append(T, b, idx);
+        if (T->shared) list_append(T, b, idx);
+        else priv_list_append(T, b, en);
         bucket_unlock(T, b);
         int r = fx_sleep(t, s, deadline, clk);
         bucket_lock(T, b);
         int st = en->state;
-        if (st == FXS_QUEUED) list_remove(T, idx);
+        if (st == FXS_QUEUED) {
+            if (T->shared) list_remove(T, idx);
+            else priv_list_remove(T, en);
+        }
         bucket_unlock(T, b);
         if (st == FXS_OWNER) { ret = 0; break; }
         if (st == FXS_QUEUED) {
@@ -926,13 +1066,26 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
 static int pi_handoff_locked(struct fx_tab *T, uint32_t b, const struct lkd_futex_key *k, uint64_t uaddr,
                              uint32_t uval, uint32_t keep_bits, int *err)
 {
-    for (uint32_t i = T->b[b].head; i; i = T->e[i - 1].next) {
-        struct fx_entry *en = &T->e[i - 1];
+    if (T->shared) {
+        for (uint32_t i = T->b[b].head; i; i = T->e[i - 1].next) {
+            struct fx_entry *en = &T->e[i - 1];
+            if (!en->pi || !key_match(en, k)) continue;
+            uint32_t nv = (uint32_t)en->tid | LX_FUTEX_WAITERS | keep_bits;
+            int c = cmpxchg_word(uaddr, &uval, nv);
+            if (c != 0) { *err = c < 0 ? c : -LX_EAGAIN; return 0; }
+            list_remove(T, i);
+            en->state = FXS_OWNER;
+            sleeper_wake(sleeper_of(T, en), en->vec + 1);
+            return 1;
+        }
+        return 0;
+    }
+    for (struct fx_entry *en = T->b[b].phead; en; en = en->pnext) {
         if (!en->pi || !key_match(en, k)) continue;
         uint32_t nv = (uint32_t)en->tid | LX_FUTEX_WAITERS | keep_bits;
         int c = cmpxchg_word(uaddr, &uval, nv);
         if (c != 0) { *err = c < 0 ? c : -LX_EAGAIN; return 0; }
-        list_remove(T, i);
+        priv_list_remove(T, en);
         en->state = FXS_OWNER;
         sleeper_wake(sleeper_of(T, en), en->vec + 1);
         return 1;

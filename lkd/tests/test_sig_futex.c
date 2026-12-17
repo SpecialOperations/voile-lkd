@@ -1005,6 +1005,29 @@ LT_TEST(far_future_timeout_no_overflow)
     lkd_sig_set_mask(t, 0);
 }
 
+LT_TEST(private_embedded_fast_eagain_and_requeue)
+{
+    lkd_task *t = g_main;
+    static _Atomic uint32_t f1 = 7, f2 = 0;
+
+    /* Fast -EAGAIN before locking/allocating. */
+    LT_ERRNO(fx(t, &f1, LX_FUTEX_WAIT | FPRIV, 99, 0, NULL, 0), LX_EAGAIN);
+
+    /* Embedded private waiter requeued from f1 to f2 and woken on f2. */
+    f1 = 1;
+    struct waiter wt;
+    start_waiter(&wt, t, &f1, 1, LX_FUTEX_WAIT | FPRIV, 0);
+    usleep(20000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    f1 = 2;
+    LT_EQ(fx(t, &f1, LX_FUTEX_CMP_REQUEUE | FPRIV, 0, 1, &f2, 2), 1);
+    usleep(10000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    LT_EQ(fx(t, &f2, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0), 1);
+    pthread_join(wt.th, NULL);
+    LT_EQ(wt.ret, 0);
+}
+
 int main(void)
 {
     LT_EQ(fake_engine_init(), 0);
@@ -1027,5 +1050,6 @@ int main(void)
     LT_RUN(private_signal_and_task_wake_interrupt);
     LT_RUN(private_requeue_and_wake_op_stress);
     LT_RUN(far_future_timeout_no_overflow);
+    LT_RUN(private_embedded_fast_eagain_and_requeue);
     return lt_finish();
 }

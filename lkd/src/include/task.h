@@ -153,6 +153,9 @@ struct lkd_task {
 
     struct lkd_ptrace_task ptrace; /* ptrace link, see ptrace.h */
     int exit_code;                 /* argument of sys_exit for this thread */
+
+    /* Embedded private futex sleeper + entry (sig-owned; avoids global alloc_lock on n==1 waits). */
+    _Alignas(64) uint8_t fx_priv_storage[192];
 };
 
 /* ---- Registry snapshots (readable for any process of the family) ------------------------------- */
