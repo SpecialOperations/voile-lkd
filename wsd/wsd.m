@@ -2500,7 +2500,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (self.fgWidth == buffer.width && self.fgHeight == buffer.height && self.fgFormat == format)
     return;
 
+  BOOL wasActive = self.fgActive;
   [self resetFrameGen];
+  self.fgActive = wasActive;
   self.fgWidth = buffer.width;
   self.fgHeight = buffer.height;
   self.fgFormat = format;
@@ -2824,7 +2826,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       }
     }
   }
-  if (presented.width == d.texture.width && presented.height == d.texture.height &&
+  if (!d.texture.framebufferOnly &&
+      presented.width == d.texture.width && presented.height == d.texture.height &&
       presented.pixelFormat == d.texture.pixelFormat) {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:presented sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -4109,14 +4112,18 @@ static void maybe_apply_app_icon(WsdClient *client) {
     WsdWindow *w = [self win:m->window_id req:type];
     if (!w) break;
     float hz = (float)m->value;
-    if (hz > 0) {
-      w.link.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
-    } else if (g_frame_rate_cap > 0) {
+    CAFrameRateRange range;
+    if (g_frame_rate_cap > 0) {
       float cap = (float)g_frame_rate_cap;
-      w.link.preferredFrameRateRange = CAFrameRateRangeMake(cap, cap, cap);
+      float eff = (hz > 0 && hz < cap) ? hz : cap;
+      range = CAFrameRateRangeMake(eff, eff, eff);
+    } else if (hz > 0) {
+      range = CAFrameRateRangeMake(hz, hz, hz);
     } else {
-      w.link.preferredFrameRateRange = CAFrameRateRangeDefault;
+      range = CAFrameRateRangeDefault;
     }
+    w.link.preferredFrameRateRange = range;
+    if (w.overlay && w.overlay.link) w.overlay.link.preferredFrameRateRange = range;
     LOG("client %d: window %u preferred frame rate %u Hz", self.pid, m->window_id, m->value);
     break;
   }
@@ -4647,6 +4654,7 @@ int main(int argc, char **argv) {
     if (lowlat_cli >= 0) g_low_latency = lowlat_cli != 0;
     const char *imm_env = getenv("WSD_IMMEDIATE_PRESENT");
     if (imm_env && !strcmp(imm_env, "0")) g_immediate_present = NO;
+    if (g_frame_rate_cap > 0) g_immediate_present = NO;
     const char *pres_imm_env = getenv("WSD_PRESENT_IMMEDIATE");
     if (pres_imm_env && *pres_imm_env) g_present_immediate_env = strcmp(pres_imm_env, "0") != 0;
     const char *dsync_env = getenv("WSD_DISPLAY_SYNC");
