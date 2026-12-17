@@ -538,6 +538,7 @@ static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
 {
     uint32_t slots[NT_LINKS_PER_W];
     uint32_t nlinks = 0;
+    int bad = 0;
     meta_lock();
     struct nt_waiter *w = waiter(wi);
     if (!w->used || w->pid != dead_pid) {
@@ -545,35 +546,32 @@ static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
         return;
     }
     nlinks = w->nlinks;
-    if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
-    for (uint32_t k = 0; k < nlinks; k++) {
-        slots[k] = w->links[k].slot;
-        if (!slots[k] || slots[k] > NT_OBJS) { nlinks = 0; break; }
+    if (nlinks == 0) {
+        w->used = 0;
+        meta_unlock();
+        return;
+    }
+    if (nlinks > NT_LINKS_PER_W) {
+        bad = 1;
+    } else {
+        for (uint32_t k = 0; k < nlinks; k++) {
+            slots[k] = w->links[k].slot;
+            if (!slots[k] || slots[k] > NT_OBJS) { bad = 1; break; }
+        }
     }
     meta_unlock();
-    if (!nlinks) return;
+    if (bad) return;
 
     uint32_t wb[NT_BUCKETS], wnb = 0;
     for (uint32_t k = 0; k < nlinks; k++) bucket_insert(wb, &wnb, bucket_idx(slots[k]));
     buckets_lock(wb, wnb);
-    if (!w->used || w->pid != dead_pid || w->nlinks != nlinks) {
-        buckets_unlock(wb, wnb);
-        return;
+    meta_lock();
+    int match = w->used && w->pid == dead_pid && w->nlinks == nlinks;
+    for (uint32_t k = 0; k < nlinks && match; k++) {
+        if (w->links[k].slot != slots[k]) match = 0;
     }
-    for (uint32_t k = 0; k < nlinks; k++) {
-        if (w->links[k].slot != slots[k]) {
-            buckets_unlock(wb, wnb);
-            return;
-        }
-    }
-    int was[NT_LINKS_PER_W];
-    for (uint32_t k = 0; k < nlinks; k++) was[k] = ev_slow_enter(obj(slots[k]));
-    waiter_unlink_and_free_locked(wi);
-    for (uint32_t k = 0; k < nlinks; k++) {
-        struct nt_obj *o = obj(slots[k]);
-        if (!was[k] && atomic_load_explicit(&o->type, memory_order_relaxed) == NT_EVENT && o->refs > 0)
-            ev_slow_exit(o);
-    }
+    if (match) waiter_unlink_and_free_meta_held(wi);
+    meta_unlock();
     buckets_unlock(wb, wnb);
 }
 
@@ -1045,7 +1043,7 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
     waiter_unlink_and_free_locked(wi);
     for (uint32_t k = 0; k < nu; k++) {
         struct nt_obj *ok = obj(us[k].slot);
-        if (!was[k] && atomic_load_explicit(&ok->type, memory_order_relaxed) == NT_EVENT)
+        if (!was[k] && atomic_load_explicit(&ok->type, memory_order_relaxed) == NT_EVENT && ok->refs > 0)
             ev_slow_exit(ok);
     }
     buckets_unlock(b, nb);
@@ -1165,7 +1163,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
                 uint32_t wi = link_wi(lid);
                 struct nt_waiter *w = waiter(wi);
                 int32_t wpid = w->pid;
-                if (wpid && wpid != me && nprobes < 8) {
+                if (wpid && wpid != me && nprobes < 8 && nverified < (int)NT_WAITERS) {
                     int seen = 0;
                     for (int i = 0; i < nverified && !seen; i++)
                         if (verified_pids[i] == wpid) seen = 1;

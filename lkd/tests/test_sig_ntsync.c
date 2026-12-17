@@ -798,11 +798,13 @@ LT_TEST(single_with_alert_and_dead_waiter_reap)
     LT_EQ(wa.ret, 0);
     LT_EQ(wa.index, 0);
 
-    /* Cross-process dead waiter is reaped cleanly outside spinlocks before EVENT_SET consumes it. */
+    /* Cross-process dead waiters (multi-object and 0-object) are reaped cleanly before EVENT_SET consumes ev. */
     fflush(NULL);
     pid_t c = lkd_fork_host(T, 0);
     if (c == 0) {
         alarm(20);
+        struct w zw;
+        w_start(&zw, 3, 0, &ev, 0, 1, -1);
         uint32_t cidx = 0;
         wait_as(T, 2, 0, &ev, 1, -1, 1, alert, &cidx);
         _exit(0);
