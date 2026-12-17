@@ -612,6 +612,7 @@ void lkd_mm_guard_close(uint64_t page)
 
 void lkd_mm_guard_close_all(void)
 {
+    if (__builtin_expect(!atomic_load_explicit(&mm_any_guarded, memory_order_relaxed), 1)) return;
     while (guard_open_n > 0) lkd_mm_guard_close(guard_open[--guard_open_n]);
 }
 

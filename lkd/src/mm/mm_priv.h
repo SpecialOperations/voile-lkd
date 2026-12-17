@@ -315,7 +315,7 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
 int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end);  /* re-apply I2 on host pages */
 int mm_page_union(lkd_mm *mm, uint64_t p);                      /* I2: union of the sub-pages' rights (VMA lock held) */
 int mm_page_guarded(lkd_mm *mm, uint64_t p);                    /* guarded host page, see mm.c (VMA lock held) */
-extern _Atomic int mm_any_guarded;
+#define mm_any_guarded lkd_mm_any_guarded
 void mm_guard_open_range(lkd_mm *mm, uint64_t gva, uint64_t len, int write); /* LKD copies: open the guarded pages of the range */
 void mm_host_cleanup(lkd_mm *mm, uint64_t start, uint64_t end); /* I1/I2 after VMAs left [start,end) */
 int mm_fill(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e); /* zero or file content into [s,e) */

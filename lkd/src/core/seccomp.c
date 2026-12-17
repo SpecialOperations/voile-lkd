@@ -523,7 +523,7 @@ int lkd_seccomp_check(lkd_task *t, const lkd_sysreq *in, int64_t *rax_out, lkd_d
     if (!head)
         return 0;
 
-    uint64_t rip = current_ip(t);
+    uint64_t rip = in->rip ? in->rip : current_ip(t);
     struct lx_seccomp_data sd;
     sd.nr = (int32_t)in->nr;
     sd.arch = LX_AUDIT_ARCH_X86_64;

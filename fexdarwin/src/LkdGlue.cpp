@@ -798,6 +798,7 @@ void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame) {
   T->InLkd.store(true);
   // Linux reports RIP after the syscall instruction while the call runs (ptrace, signal frames).
   St.rip += 2;
+  Rq.rip = St.rip;
   int64_t Rax = 0;
   const uint64_t T0 = HitchLog::ProfileEnabled() ? HitchLog::NowNs() : 0;
   const lkd_disp D = lkd_syscall(T->Task, &Rq, &Rax);

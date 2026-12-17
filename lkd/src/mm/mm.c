@@ -382,7 +382,7 @@ int mm_page_union(lkd_mm *mm, uint64_t p)
     return h;
 }
 
-_Atomic int mm_any_guarded; /* a guarded page was seen in this process: LKD copies look for them (mm_guard_open_range) */
+_Atomic int lkd_mm_any_guarded; /* a guarded page was seen in this process: LKD copies look for them (mm_guard_open_range) */
 
 /* A Windows module's file. Wine maps a module that needs its pages edited (relocations, an image section that is not
  * file backed) from a temporary file of its own: /tmp/.wine-UID/server-.../tmpmap-N. */

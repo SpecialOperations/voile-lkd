@@ -105,20 +105,25 @@ void lkd_core_register_syscalls(void)
  * BLOCK, anything else kills the process with SIGSYS, an unreadable one with SIGSEGV. Returns 0 to run the
  * syscall, 1 when it was dispatched, 2 when the engine completed it instead of the SIGSYS (ops->sud_shortcut,
  * never for a traced task: its tracer sees every signal). */
-static int user_dispatch(lkd_task *t, uint64_t nr)
+static int user_dispatch(lkd_task *t, const lkd_sysreq *in)
 {
     const lkd_engine_ops *ops = lkd_engine();
-    lkd_regs r;
-    if (!ops || !ops->get_regs || ops->get_regs(t, &r) < 0) return 0;
-    if (r.rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
+    uint64_t rip = in->rip;
+    if (!rip) {
+        lkd_regs r;
+        if (!ops || !ops->get_regs || ops->get_regs(t, &r) < 0) return 0;
+        rip = r.rip;
+    }
+    if (rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
     if (t->sud_selector) {
         uint8_t state;
         if (lkd_user_read(t->sud_selector, &state, 1)) { lkd_sig_force_exit(t, LX_SIGSEGV); return 1; }
         if (state == 0) return 0;
         if (state != 1) { lkd_sig_force_exit(t, LX_SIGSYS); return 1; }
     }
-    if (ops->sud_shortcut && !(atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) && ops->sud_shortcut(t, nr)) return 2;
-    lkd_sig_user_dispatch(t, r.rip, (int)nr);
+    if (ops && ops->sud_shortcut && !(atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) && ops->sud_shortcut(t, in->nr))
+        return 2;
+    lkd_sig_user_dispatch(t, rip, (int)in->nr);
     return 1;
 }
 
@@ -126,7 +131,7 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
 {
     /* A dispatched syscall is not run and RAX keeps its number (syscall_rollback). */
     if (t->sud_on) {
-        int d = user_dispatch(t, in->nr);
+        int d = user_dispatch(t, in);
         if (d == 2) return LKD_CONTEXT_REPLACED;
         if (d) {
             *rax = (int64_t)in->nr;
@@ -158,7 +163,7 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
             if (disp == LKD_RETURN && traced) lkd_ptrace_syscall_exit(t, &ret);
             if (lkd_trace_level()) lkd_trace_exit(t, &rq, ret);
             atomic_store(&t->cur_nr, -1);
-            lkd_mm_guard_close_all();
+            lkd_mm_guard_close_all_fast();
             *rax = ret;
             return disp;
         }
@@ -187,7 +192,7 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
     else if (disp == LKD_CONTEXT_REPLACED && traced) lkd_ptrace_syscall_exit_replaced(t);
     if (lkd_trace_level()) lkd_trace_exit(t, &rq, disp == LKD_RESTART ? -LX_ERESTARTSYS : ret);
     atomic_store(&t->cur_nr, -1);
-    lkd_mm_guard_close_all(); /* guarded host pages opened for this call's copies (src/mm/watch.c) */
+    lkd_mm_guard_close_all_fast(); /* guarded host pages opened for this call's copies (src/mm/watch.c) */
     *rax = ret;
     return disp;
 }

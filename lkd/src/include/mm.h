@@ -108,8 +108,15 @@ int lkd_mm_guard_fault(uint64_t gva, int write, uint64_t *page_out);
 int lkd_mm_guard_read(uint64_t gva, void *dst, unsigned len);
 int lkd_mm_guard_aliases(uint64_t gva, const void *alias[4], const uint64_t **gen, uint64_t *gen_now);
 int lkd_mm_guard_store(uint64_t gva);
+extern _Atomic int lkd_mm_any_guarded;
 void lkd_mm_guard_close(uint64_t page);
 void lkd_mm_guard_close_all(void);
+
+static inline void lkd_mm_guard_close_all_fast(void)
+{
+    if (__builtin_expect(atomic_load_explicit(&lkd_mm_any_guarded, memory_order_relaxed) != 0, 0))
+        lkd_mm_guard_close_all();
+}
 
 /* ---- /proc support ---------------------------------------------------------------------------- */
 
