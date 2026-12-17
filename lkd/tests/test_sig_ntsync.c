@@ -760,6 +760,67 @@ LT_TEST(dup_fd_wait_any_vs_event_set_race)
     SC(T, close, (uint64_t)ev);
 }
 
+LT_TEST(single_with_alert_and_dead_waiter_reap)
+{
+    int ev = create_event(0, 0), alert = create_event(0, 0);
+    LT_CHECK(ev >= 0 && alert >= 0);
+    uint32_t prev = 99, idx = 99;
+
+    /* Single object + alert != 0: pre-signaled object wakes via lock-free path with index 0. */
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    LT_EQ(wait_as(T, 0, 0, &ev, 1, 0, 1, alert, &idx), 0);
+    LT_EQ(idx, 0);
+
+    /* Single object + alert != 0: blocking wait woken by alert returns index == 1. */
+    struct w wa;
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 1; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = alert;
+    wa.fds[0] = ev;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(alert, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 1);
+
+    /* Single object + alert != 0: blocking wait woken by object returns index == 0. */
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 1; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = alert;
+    wa.fds[0] = ev;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 0);
+
+    /* Cross-process dead waiter is reaped cleanly outside spinlocks before EVENT_SET consumes it. */
+    fflush(NULL);
+    pid_t c = lkd_fork_host(T, 0);
+    if (c == 0) {
+        alarm(20);
+        uint32_t cidx = 0;
+        wait_as(T, 2, 0, &ev, 1, -1, 1, alert, &cidx);
+        _exit(0);
+    }
+    LT_CHECK(c > 0);
+    usleep(40000);
+    kill(c, SIGKILL);
+    int st = 0;
+    LT_EQ(waitpid(c, &st, 0), c);
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    uint32_t m = 0, s = 0;
+    LT_EQ(read2(ev, EVENT_READ, &m, &s), 0);
+    LT_EQ(s, 1);
+
+    SC(T, close, (uint64_t)ev);
+    SC(T, close, (uint64_t)alert);
+}
+
 int main(void)
 {
     procfs_fixture();
@@ -780,5 +841,6 @@ int main(void)
     LT_RUN(sharded_parallel_events_stress);
     LT_RUN(fast_path_vs_wait_all_race);
     LT_RUN(dup_fd_wait_any_vs_event_set_race);
+    LT_RUN(single_with_alert_and_dead_waiter_reap);
     return lt_finish();
 }
