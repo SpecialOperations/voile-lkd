@@ -83,7 +83,6 @@ static int64_t do_rmdir(lkd_task *t, int dirfd, const char *path)
     if (rc == 0 && (fs_is_mount_point(r->gpath) || r->synthetic)) rc = -LX_EBUSY;
     if (rc == 0) rc = ns_writable(r, 0);
     if (rc == 0 && rmdir(r->host) < 0) rc = (int)LKD_HOST_ERR();
-    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 
@@ -95,7 +94,6 @@ static int64_t do_unlink(lkd_task *t, int dirfd, const char *path)
     if (rc == 0 && LX_S_ISDIR(fs_res_mode(r))) rc = -LX_EISDIR;
     if (rc == 0) rc = ns_writable(r, 0);
     if (rc == 0 && unlink(r->host) < 0) rc = (int)LKD_HOST_ERR();
-    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 
@@ -164,7 +162,6 @@ static int64_t do_renameat2(lkd_task *t, int ofd, uint64_t opg, int nfd, uint64_
         int hr = hf ? renamex_np(ro->host, rn->host, hf) : rename(ro->host, rn->host);
         if (hr < 0) rc = (int)LKD_HOST_ERR();
     }
-    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 LKD_SYSCALL(rename) { return do_renameat2(t, LX_AT_FDCWD, LKD_ARGP(0), LX_AT_FDCWD, LKD_ARGP(1), 0); }
@@ -216,7 +213,6 @@ static int64_t do_symlinkat(lkd_task *t, uint64_t tg, int nfd, uint64_t npg)
     if (rc == 0 && r->trailing_slash) rc = -LX_ENOENT;
     if (rc == 0) rc = ns_writable(r, 1);
     if (rc == 0 && symlink(target, r->host) < 0) rc = (int)LKD_HOST_ERR();
-    if (rc == 0) fs_dircache_invalidate();
     return rc;
 }
 LKD_SYSCALL(symlink) { return do_symlinkat(t, LKD_ARGP(0), LX_AT_FDCWD, LKD_ARGP(1)); }

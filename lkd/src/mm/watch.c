@@ -147,7 +147,7 @@ static uint64_t bitmap_next_set(_Atomic uint64_t *bits, uint64_t p, uint64_t q)
     return r < q ? r : q;
 }
 
-/* Clear watch and validation bits of host pages [p, q). */
+/* Clear watch bits of host pages [p, q); vbits stays sticky across unmaps until exec/fork reset. */
 void mm_unwatch_range(uint64_t p, uint64_t q)
 {
     if (p >= q) return;
@@ -155,7 +155,6 @@ void mm_unwatch_range(uint64_t p, uint64_t q)
     if (q > mm_win.g_hi) q = mm_win.g_hi;
     if (p >= q) return;
     bitmap_clear_range(wbits, p, q);
-    bitmap_clear_range(vbits, p, q);
 }
 
 /* First watched host page in [p, q), or q. Zero words are skipped 64 pages at a time. */
@@ -640,10 +639,14 @@ void lkd_mm_note_validated(uint64_t gva)
     if (mm) atomic_store_explicit(&mm->watch_active, 1, memory_order_release);
 }
 
-int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e)
+int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e, int had_exec)
 {
     if (s >= e) return 0;
     if (!mm || !atomic_load_explicit(&mm->watch_active, memory_order_acquire)) return 1;
+    if (had_exec) return 1;
+    for (mm_vma *v = vt_first_end_after(&mm->vt, s); v && v->start < e; v = vt_next(&mm->vt, v)) {
+        if (v->prot & LX_PROT_EXEC) return 1;
+    }
     uint64_t p0 = HP_DOWN(s), pe = HP_UP(e);
     if (p0 < mm_win.g_lo) p0 = mm_win.g_lo;
     if (pe > mm_win.g_hi) pe = mm_win.g_hi;

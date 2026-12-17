@@ -431,34 +431,42 @@ LT_TEST(watched_only_jit_invalidation)
     uint64_t wp = HP_UP((uint64_t)watched);
     LT_EQ(lkd_mm_watch_code(wp, 0x10), 0);
 
-    /* Unwatched RX mapping/protect/unmap while watch_active=1 must skip global invalidation. */
+    /* Pure RW heap protect/unmap and fresh unwatched RW->RX must skip global invalidation. */
     int n0 = fake_invalidate_count;
-    int64_t unwatched = MMAP(0, 0x8000, RX, PA);
-    uint64_t upg = HP_UP((uint64_t)unwatched);
-    LT_EQ(fake_invalidate_count, n0);
-    LT_EQ(sc(LKD_NR_mprotect, upg, 0x4000, RW, 0, 0, 0), 0);
-    LT_EQ(fake_invalidate_count, n0);
-    LT_EQ(sc(LKD_NR_munmap, (uint64_t)unwatched, 0x8000, 0, 0, 0, 0), 0);
+    int64_t rw = MMAP(0, 0x8000, RW, PA);
+    uint64_t rwp = HP_UP((uint64_t)rw);
+    LT_EQ(sc(LKD_NR_mprotect, rwp, 0x4000, LX_PROT_READ, 0, 0, 0), 0);
+    LT_EQ(sc(LKD_NR_mprotect, rwp, 0x4000, RX, 0, 0, 0), 0);
     LT_EQ(fake_invalidate_count, n0);
 
-    /* Watched page mprotect(RX->RW) must invalidate; munmap of watched RX page also invalidates. */
-    LT_EQ(sc(LKD_NR_mprotect, wp, 0x4000, RW, 0, 0, 0), 0);
+    /* Any PROT_EXEC VMA losing exec or being unmapped invalidates (prevents JIT race). */
+    LT_EQ(sc(LKD_NR_munmap, (uint64_t)rw, 0x8000, 0, 0, 0, 0), 0);
     LT_CHECK(fake_invalidate_count > n0);
+
+    /* Watched page mprotect(RX->RW) must invalidate; munmap of watched RX page also invalidates. */
+    int n1 = fake_invalidate_count;
+    LT_EQ(sc(LKD_NR_mprotect, wp, 0x4000, RW, 0, 0, 0), 0);
+    LT_CHECK(fake_invalidate_count > n1);
     LT_EQ(sc(LKD_NR_munmap, (uint64_t)watched, 0x8000, 0, 0, 0, 0), 0);
     int64_t watched2 = MMAP(0, 0x8000, RX | LX_PROT_WRITE, PA);
     uint64_t wp2 = HP_UP((uint64_t)watched2);
     LT_EQ(lkd_mm_watch_code(wp2, 0x10), 0);
-    int n1 = fake_invalidate_count;
+    int n2 = fake_invalidate_count;
     LT_EQ(sc(LKD_NR_munmap, (uint64_t)watched2, 0x8000, 0, 0, 0, 0), 0);
-    LT_CHECK(fake_invalidate_count > n1);
+    LT_CHECK(fake_invalidate_count > n2);
 
-    /* SMC-validated page (marked via lkd_mm_note_validated) also triggers invalidation on unmap. */
+    /* vbits persists across munmap+mmap(RW); subsequent RW->RX still invalidates until exec reset. */
     int64_t val = MMAP(0, 0x8000, RX, PA);
     uint64_t vp = HP_UP((uint64_t)val);
     lkd_mm_note_validated(vp);
-    int n2 = fake_invalidate_count;
     LT_EQ(sc(LKD_NR_munmap, (uint64_t)val, 0x8000, 0, 0, 0, 0), 0);
-    LT_CHECK(fake_invalidate_count > n2);
+    LT_EQ(mm_next_validated(vp, vp + 0x4000), vp);
+    LT_EQ(MMAP(vp, 0x4000, RW, PA | LX_MAP_FIXED), (int64_t)vp);
+    int n3 = fake_invalidate_count;
+    LT_EQ(sc(LKD_NR_mprotect, vp, 0x4000, RX, 0, 0, 0), 0);
+    LT_CHECK(fake_invalidate_count > n3);
+    lkd_mm_exec_commit(T);
+    LT_EQ(mm_next_validated(vp, vp + 0x4000), vp + 0x4000);
     down();
 }
 

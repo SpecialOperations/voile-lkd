@@ -28,6 +28,7 @@ struct fs_mount {
     size_t glen;
     int kind;
     char *host;                  /* FS_MNT_HOST: canonical host directory (realpath) */
+    int host_fd;                 /* FS_MNT_HOST: O_RDONLY|O_DIRECTORY fd of mount root, else -1 */
     int ro;
     const lkd_vmount_ops *ops;   /* FS_MNT_VIRT */
     void *priv;
@@ -66,7 +67,6 @@ struct fs_res {
 /* Resolve gpath relative to dirfd (LX_AT_FDCWD or a directory fd) against the task's root.
  * Returns 0 or -errno. Empty path: -ENOENT (callers handle AT_EMPTY_PATH first). */
 int fs_resolve(lkd_task *t, int dirfd, const char *gpath, unsigned flags, struct fs_res *r);
-void fs_dircache_invalidate(void);
 /* openat2 RESOLVE_* restrictions applied by fs_resolve on the calling thread while set. */
 #define FS_RESOLVE_NO_XDEV 0x01u
 #define FS_RESOLVE_NO_MAGICLINKS 0x02u

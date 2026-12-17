@@ -464,7 +464,7 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t 
     case LX_MADV_DONTNEED_LOCKED:
         if (locked && b == LX_MADV_DONTNEED) return -LX_EINVAL;
         if (v->vflags & VF_HOSTSHARED) return 0; /* shared pages refault with the same content */
-        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e)) mm_inval_add(iv, s, e);
+        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e, 1)) mm_inval_add(iv, s, e);
         return discard(mm, v, s, e);
     case LX_MADV_FREE:
         if (locked) return -LX_EINVAL;
@@ -495,7 +495,7 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t 
         memset(mm_h(s), 0, e - s); /* shmem_fallocate(PUNCH_HOLE): the range reads zeros everywhere */
         mm_host_refresh(mm, s, e);
         mm_watch_unlock();
-        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e)) mm_inval_add(iv, s, e);
+        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e, 1)) mm_inval_add(iv, s, e);
         return 0;
     case LX_MADV_WILLNEED:
     case LX_MADV_NORMAL:

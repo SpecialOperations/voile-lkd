@@ -636,7 +636,7 @@ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *i
             if (HP_DOWN(v->start) <= pg_lo) was_lo = 1;
             if (HP_DOWN(v->end - 1) >= pg_hi) was_hi = 1;
         }
-        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, v->start, v->end)) mm_inval_add(iv, v->start, v->end);
+        if ((v->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, v->start, v->end, 1)) mm_inval_add(iv, v->start, v->end);
         if (v->vflags & VF_LOCKED) {
             mm->locked_bytes -= v->end - v->start;
             munlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start));
@@ -884,7 +884,7 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
     mm_merge_around(mm, s, e);
     mm_host_refresh(mm, s, e);
     if (!hostshared) mm_watch_unlock();
-    if ((rq->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e)) mm_inval_add(iv, s, e);
+    if ((rq->prot & LX_PROT_EXEC) && mm_range_needs_inval(mm, s, e, 1)) mm_inval_add(iv, s, e);
     return (int64_t)s;
 }
 
@@ -918,7 +918,7 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
         if (v->prot != prot) {
             if ((err = mm_split(mm, cur)) || (err = mm_split(mm, pe))) break;
             v = vt_find(&mm->vt, cur);
-            if (((v->prot | prot) & LX_PROT_EXEC) && mm_range_needs_inval(mm, cur, pe)) mm_inval_add(iv, cur, pe);
+            if (((v->prot | prot) & LX_PROT_EXEC) && mm_range_needs_inval(mm, cur, pe, (v->prot & LX_PROT_EXEC) != 0)) mm_inval_add(iv, cur, pe);
             mm_wlock_same(mm);
             vt_account(&mm->vt, v, -1);
             v->prot = prot;
