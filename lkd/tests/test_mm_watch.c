@@ -5,6 +5,7 @@
  * is what the engine does: lkd_fault_try_recover first, then lkd_mm_code_write_fault for any store fault
  * (ESR EC 0x24, WnR = 1). The fault status is not filtered: a store to a read-only page that is not
  * resident yet is a TRANSLATION fault (DFSC 0x06, MESURE below), a resident one a permission fault. */
+#include <mach/mach.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -470,6 +471,70 @@ LT_TEST(watched_only_jit_invalidation)
     down();
 }
 
+static uint64_t proc_rss_bytes(void)
+{
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS)
+        return 0;
+    return (uint64_t)info.resident_size;
+}
+
+LT_TEST(l1_watch_bitmap_and_lazy_vbits)
+{
+    up();
+    uint64_t lo = lkd_mm_window_guest_lo(), hi = lkd_mm_window_guest_hi();
+    uint64_t span = hi - lo;
+    LT_CHECK(span >= (1ull << 30));
+
+    /* Idle scan across the entire window must return hi/0 without faulting bitmap pages. */
+    uint64_t r0 = proc_rss_bytes();
+    LT_EQ(mm_next_watched(lo, hi), hi);
+    LT_EQ(mm_next_validated(lo, hi), hi);
+    for (uint64_t a = lo; a < hi; a += (128ull << 20)) LT_EQ(mm_watched(a), 0);
+    mm_watch_lock();
+    mm_unwatch_range(lo, hi);
+    mm_watch_unlock();
+    uint64_t r1 = proc_rss_bytes();
+    LT_CHECK(r1 <= r0 + (64u << 10));
+
+    /* Watch pages in separate L1 slices (if window >= 2 GiB) or wide offsets, then verify L1 scan + clear. */
+    int64_t m0 = MMAP(lo + 0x100000, 0x8000, RX | LX_PROT_WRITE, PA | LX_MAP_FIXED);
+    LT_EQ(m0, (int64_t)(lo + 0x100000));
+    uint64_t p0 = HP_UP((uint64_t)m0);
+    LT_EQ(lkd_mm_watch_code(p0, 0x100), 0);
+    LT_EQ(mm_watched(p0), 1);
+    LT_EQ(mm_next_watched(lo, hi), p0);
+    LT_EQ(mm_next_watched(p0 + mm_hps, hi), hi);
+    LT_EQ(mm_next_watched(p0 + mm_hps, hi + 0x10000), hi + 0x10000);
+
+    if (span > (2ull << 30) + 0x200000) {
+        uint64_t far_addr = lo + (2ull << 30) + 0x100000;
+        int64_t m1 = MMAP(far_addr, 0x8000, RX | LX_PROT_WRITE, PA | LX_MAP_FIXED);
+        LT_EQ(m1, (int64_t)far_addr);
+        uint64_t p1 = HP_UP((uint64_t)m1);
+        LT_EQ(lkd_mm_watch_code(p1, 0x100), 0);
+        LT_EQ(mm_next_watched(p0 + mm_hps, hi), p1);
+        LT_EQ(mm_next_watched(p1 + mm_hps, hi), hi);
+        mm_watch_lock();
+        mm_unwatch_range(p1, p1 + mm_hps);
+        mm_watch_unlock();
+        LT_EQ(mm_watched(p1), 0);
+        LT_EQ(mm_next_watched(p0 + mm_hps, hi), hi);
+    }
+
+    LT_EQ(mm_unwatch_bit(p0), 1);
+    LT_EQ(mm_unwatch_bit(p0), 0);
+    LT_EQ(mm_next_watched(lo, hi), hi);
+
+    /* Lazy vbits allocates on demand and tracks validated pages cleanly. */
+    lkd_mm_note_validated(p0);
+    LT_EQ(mm_next_validated(lo, hi), p0);
+    lkd_mm_exec_commit(T);
+    LT_EQ(mm_next_validated(lo, hi), hi);
+    down();
+}
+
 int main(void)
 {
     LT_RUN(watch_then_store);
@@ -484,5 +549,6 @@ int main(void)
     LT_RUN(shared_mapping_and_madvise);
     LT_RUN(fork_child_has_no_watch);
     LT_RUN(watched_only_jit_invalidation);
+    LT_RUN(l1_watch_bitmap_and_lazy_vbits);
     return lt_finish();
 }

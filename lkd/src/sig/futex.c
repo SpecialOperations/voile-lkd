@@ -321,6 +321,11 @@ static inline int sleeper_is_shared(const struct fx_sleeper *s)
     return shm && (uintptr_t)s >= (uintptr_t)shm->s && (uintptr_t)s < (uintptr_t)(shm->s + FX_SHM_SLEEPERS);
 }
 
+static inline int sleeper_is_priv_pool(const struct fx_sleeper *s)
+{
+    return (uintptr_t)s >= (uintptr_t)g_priv.s && (uintptr_t)s < (uintptr_t)(g_priv.s + FX_PRIV_SLEEPERS);
+}
+
 /* Set the waking index (first waker wins). Returns 1 if marked (caller must wake), 0 otherwise. */
 static int sleeper_mark(struct fx_sleeper *s, uint32_t value)
 {
@@ -332,16 +337,13 @@ static int sleeper_mark(struct fx_sleeper *s, uint32_t value)
     }
 }
 
-/* Set the waking index (first waker wins) and wake the sleeper. Called with the entry's bucket lock
- * held, which keeps the sleeper slot alive until its owner unqueues under the same lock. */
-static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
-{
-    if (sleeper_mark(s, value))
-        os_sync_wake_by_address_any((void *)&s->word, 8,
-                                    sleeper_is_shared(s) ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
-}
-
-struct fx_wakeq { uint32_t slots[64]; int n; };
+struct fx_wakeq {
+    uint32_t slots[64];
+    int n;
+    struct fx_sleeper *priv[64];
+    lkd_task *priv_tasks[64];
+    int npriv;
+};
 
 static inline void wakeq_push(struct fx_wakeq *q, uint32_t slot)
 {
@@ -349,10 +351,43 @@ static inline void wakeq_push(struct fx_wakeq *q, uint32_t slot)
     else sig_shared_sleeper_kick(slot);
 }
 
+/* Mark a private sleeper under bucket_lock and defer os_sync_wake_by_address_any until after unlock.
+ * Takes a ref on task-embedded sleepers before the waiter can observe FXS_WOKEN and exit. */
+static inline void wakeq_push_priv(struct fx_wakeq *q, struct fx_sleeper *s, uint32_t value)
+{
+    if (!s) return;
+    if (sleeper_is_shared(s)) {
+        if (sleeper_mark(s, value)) {
+            uint32_t slot = sig_shared_sleeper_index(s);
+            if (q) wakeq_push(q, slot);
+            else sig_shared_sleeper_kick(slot);
+        }
+        return;
+    }
+    lkd_task *wt = (!sleeper_is_priv_pool(s) && s->task) ? lkd_task_get((lkd_task *)(uintptr_t)s->task) : NULL;
+    if (!sleeper_mark(s, value)) {
+        if (wt) lkd_task_put(wt);
+        return;
+    }
+    if (q && q->npriv < 64) {
+        q->priv[q->npriv] = s;
+        q->priv_tasks[q->npriv] = wt;
+        q->npriv++;
+    } else {
+        os_sync_wake_by_address_any((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        if (wt) lkd_task_put(wt);
+    }
+}
+
 static inline void wakeq_flush(struct fx_wakeq *q)
 {
     for (int i = 0; i < q->n; i++) sig_shared_sleeper_kick(q->slots[i]);
     q->n = 0;
+    for (int i = 0; i < q->npriv; i++) {
+        os_sync_wake_by_address_any((void *)&q->priv[i]->word, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        if (q->priv_tasks[i]) lkd_task_put(q->priv_tasks[i]);
+    }
+    q->npriv = 0;
 }
 
 /* ---- shared sleepers for other waits of the family (ntsync.c) ---------------------------------- */
@@ -530,7 +565,7 @@ static int wake_locked(struct fx_tab *T, uint32_t b, const struct lkd_futex_key 
             if (e->pi) return -LX_EINVAL;
             if (!use_bitset || (e->bitset & bitset)) {
                 priv_list_remove(T, e);
-                sleeper_wake(sleeper_of(T, e), e->vec + 1);
+                wakeq_push_priv(wq, sleeper_of(T, e), e->vec + 1);
                 __atomic_store_n(&e->state, FXS_WOKEN, __ATOMIC_RELEASE);
                 if (++ret >= nr) break;
             }
@@ -919,7 +954,7 @@ static int64_t do_requeue(lkd_task *t, uint64_t u1, int ph1, uint64_t u2, int ph
                 if (en->pi) { ret = -LX_EINVAL; break; }
                 if (++task_count <= nr_wake || T1 != T2) {
                     priv_list_remove(T1, en);
-                    sleeper_wake(sleeper_of(T1, en), en->vec + 1);
+                    wakeq_push_priv(&wq, sleeper_of(T1, en), en->vec + 1);
                     __atomic_store_n(&en->state, FXS_WOKEN, __ATOMIC_RELEASE);
                 } else {
                     hb_waiters_inc(T2, b2);
@@ -1133,8 +1168,8 @@ static int pi_handoff_locked(struct fx_tab *T, uint32_t b, const struct lkd_fute
         int c = cmpxchg_word(uaddr, &uval, nv);
         if (c != 0) { *err = c < 0 ? c : -LX_EAGAIN; return 0; }
         priv_list_remove(T, en);
+        wakeq_push_priv(wq, sleeper_of(T, en), en->vec + 1);
         en->state = FXS_OWNER;
-        sleeper_wake(sleeper_of(T, en), en->vec + 1);
         return 1;
     }
     return 0;
@@ -1272,11 +1307,12 @@ LKD_SYSCALL(futex_waitv)
     int clk;
     int e = futex2_timeout(LKD_ARGP(3), LKD_ARGI(4), &deadline, &clk);
     if (e < 0) return e;
-    struct fx_w *w = calloc(n, sizeof *w);
+    struct fx_w stack_w[16];
+    struct fx_w *w = n <= 16 ? stack_w : calloc(n, sizeof *w);
     if (!w) return -LX_ENOMEM;
     e = parse_waitv(uw, n, w);
     int64_t r = e < 0 ? e : wait_multi(t, w, (int)n, deadline, clk);
-    free(w);
+    if (w != stack_w) free(w);
     return r;
 }
 

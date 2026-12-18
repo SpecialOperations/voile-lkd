@@ -275,6 +275,22 @@ int lkd_proc_lookup(int32_t pid, lkd_proc_info *out)
     return r;
 }
 
+int lkd_proc_find_by_host_pid(int32_t host_pid, lkd_proc_info *out)
+{
+    if (host_pid <= 0 || fam_ready() < 0) return -LX_ESRCH;
+    int r = -LX_ESRCH;
+    fam_lock();
+    for (int i = 0; i < FAM_MAX_PROCS; i++) {
+        if (g_procs[i].info.pid && g_procs[i].info.host_pid == host_pid && g_procs[i].info.state != 'Z') {
+            if (out) *out = g_procs[i].info;
+            r = 0;
+            break;
+        }
+    }
+    fam_unlock();
+    return r;
+}
+
 int lkd_tid_lookup(int32_t tid, lkd_tid_info *out)
 {
     if (fam_ready() < 0) return -LX_ESRCH;

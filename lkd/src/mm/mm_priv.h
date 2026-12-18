@@ -166,7 +166,8 @@ uint64_t vt_search(const vtree *t, uint64_t len, uint64_t low, uint64_t high, ui
 typedef struct { _Atomic uint32_t w; } mm_rwlock;
 #define MRW_READERS 0x0000ffffu
 #define MRW_WAITER  0x00010000u
-#define MRW_WAITERS 0x7fff0000u
+#define MRW_WAITERS 0x3fff0000u
+#define MRW_RWAITER 0x40000000u
 #define MRW_WRITER  0x80000000u
 
 static inline void mrw_rdlock(mm_rwlock *l)
@@ -176,6 +177,11 @@ static inline void mrw_rdlock(mm_rwlock *l)
         if (!(s & (MRW_WRITER | MRW_WAITERS))) {
             if (atomic_compare_exchange_weak_explicit(&l->w, &s, s + 1, memory_order_acquire, memory_order_relaxed)) return;
             continue;
+        }
+        if (!(s & MRW_RWAITER)) {
+            if (!atomic_compare_exchange_weak_explicit(&l->w, &s, s | MRW_RWAITER, memory_order_relaxed, memory_order_relaxed))
+                continue;
+            s |= MRW_RWAITER;
         }
         (void)os_sync_wait_on_address(&l->w, s, sizeof l->w, OS_SYNC_WAIT_ON_ADDRESS_NONE);
         s = atomic_load_explicit(&l->w, memory_order_relaxed);
@@ -193,7 +199,7 @@ static inline int mrw_tryrdlock(mm_rwlock *l)
 static inline void mrw_rdunlock(mm_rwlock *l)
 {
     uint32_t s = atomic_fetch_sub_explicit(&l->w, 1, memory_order_release) - 1;
-    if (!(s & MRW_READERS) && (s & MRW_WAITERS))
+    if (!(s & MRW_READERS) && (s & (MRW_WAITERS | MRW_RWAITER)))
         (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
@@ -214,11 +220,11 @@ static inline void mrw_wrlock(mm_rwlock *l)
     }
 }
 
-/* Waiting readers leave no trace in the word: always wake. Writes (map changes) are rare next to reads. */
 static inline void mrw_wrunlock(mm_rwlock *l)
 {
-    atomic_fetch_and_explicit(&l->w, ~MRW_WRITER, memory_order_release);
-    (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    uint32_t prev = atomic_fetch_and_explicit(&l->w, ~(MRW_WRITER | MRW_RWAITER), memory_order_release);
+    if (prev & (MRW_WAITERS | MRW_RWAITER))
+        (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 #define MM_GUARD_GEN_SLOTS 65536u /* hashed by host page: few collisions between the pages a game protects and its hot guarded ones */

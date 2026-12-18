@@ -1154,8 +1154,9 @@ int lkd_mm_check_range(uint64_t gva, size_t len, int need_write)
     if (r || !need_write || !len) return r;
     /* An LKD write into a page that holds translated code: drop the translations and make the page
      * writable before the copy (the same path as a guest store, lkd_mm_code_write_fault). */
-    for (uint64_t p = HP_DOWN(gva); p < gva + len; p += mm_hps)
-        if (mm_watched(p)) mm_unwatch_for_write(mm, p > gva ? p : gva, 1, NULL);
+    uint64_t pe = HP_UP(gva + len);
+    for (uint64_t p = mm_next_watched(HP_DOWN(gva), pe); p < pe; p = mm_next_watched(p + mm_hps, pe))
+        mm_unwatch_for_write(mm, p > gva ? p : gva, 1, NULL);
     return 0;
 }
 

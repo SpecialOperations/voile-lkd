@@ -243,6 +243,7 @@ int net_sock_wrap(int hfd, int domain, int type, int protocol, uint32_t lx_flags
     sk->protocol = protocol;
     sk->owned_nonblock = owned;
     sk->abs_lock_fd = -1;
+    atomic_init(&sk->peer_family_cached, 0);
     sk->pmtudisc = sk->pmtudisc6 = LX_IP_PMTUDISC_WANT;    /* inet_create, inet6_create (ip_no_pmtu_disc = 0) */
     int one = 1;
     setsockopt(hfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -548,6 +549,7 @@ static int64_t sock_connect(lkd_task *t, lkd_fdobj *o, uint64_t addr, uint32_t a
     struct net_haddr ha;
     int r = net_addr_from_bytes(t, sk, raw, alen, 0, &ha);
     if (r < 0) return r;
+    atomic_store_explicit(&sk->peer_family_cached, 0, memory_order_relaxed);
     int err = atomic_exchange(&sk->pending_err, 0);
     if (err && atomic_load(&sk->connecting)) { atomic_store(&sk->connecting, 0); net_haddr_done(&ha); return -err; }
     struct hop h = { o->host_fd, (struct sockaddr *)&ha.ss, ha.len, 1 };
@@ -587,6 +589,7 @@ static int64_t sock_connect(lkd_task *t, lkd_fdobj *o, uint64_t addr, uint32_t a
         ret = LKD_HOST_ERR();
     }
 done:
+    atomic_store_explicit(&sk->peer_family_cached, 0, memory_order_relaxed);
     if (ret == 0 && sk->domain == LX_AF_UNIX && alen > 2 && alen <= sizeof(struct lx_sockaddr_un)) {
         pthread_mutex_lock(&o->lock);
         if (raw[2]) {

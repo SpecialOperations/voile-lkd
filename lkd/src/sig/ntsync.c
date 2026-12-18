@@ -33,6 +33,42 @@
 #define NT_MAX_WAIT 64u
 #define NT_WAIT_REALTIME 0x1u
 #define NT_BUCKETS 64u
+#define NT_VERIFIED_PIDS 32
+#define NT_LIVE_CACHE_SLOTS 64u
+#define NT_LIVE_TTL_MS 40u /* ~40 ms in 1.048 ms (>> 20 ns) ticks */
+
+static _Atomic uint64_t g_live_cache[NT_LIVE_CACHE_SLOTS];
+
+static inline uint32_t nt_now_tick(void)
+{
+    return (uint32_t)(lkd_host_mono_ns() >> 20);
+}
+
+static inline int nt_pid_cached_alive(int32_t pid, uint32_t now_tick)
+{
+    if (pid <= 0) return 0;
+    uint64_t entry = atomic_load_explicit(&g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)],
+                                          memory_order_relaxed);
+    if ((int32_t)(uint32_t)entry != pid) return 0;
+    return (uint32_t)(now_tick - (uint32_t)(entry >> 32)) < NT_LIVE_TTL_MS;
+}
+
+static inline void nt_pid_cache_alive(int32_t pid, uint32_t now_tick)
+{
+    if (pid <= 0) return;
+    uint64_t entry = ((uint64_t)now_tick << 32) | (uint32_t)pid;
+    atomic_store_explicit(&g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)],
+                          entry, memory_order_relaxed);
+}
+
+static inline void nt_pid_cache_drop(int32_t pid)
+{
+    if (pid <= 0) return;
+    _Atomic uint64_t *slot = &g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)];
+    uint64_t entry = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((int32_t)(uint32_t)entry == pid)
+        atomic_compare_exchange_strong_explicit(slot, &entry, 0, memory_order_relaxed, memory_order_relaxed);
+}
 
 /* include/uapi/linux/ntsync.h: _IOW / _IOR / _IOWR('N', nr, type), asm-generic/ioctl.h encoding */
 #define NT_IOC(dir, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)'N' << 8) | (uint32_t)(nr))
@@ -596,6 +632,7 @@ static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
 /* Reap every waiter owned by a confirmed-dead PID in one pass (ZERO locks held). */
 static void reap_dead_pid(int32_t dead_pid)
 {
+    nt_pid_cache_drop(dead_pid);
     for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
         meta_lock();
         struct nt_waiter *w = waiter(wi);
@@ -1165,7 +1202,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
     uint32_t nheld = 1;
     held_b[0] = bucket_idx(f->slot);
 
-    int32_t verified_pids[NT_WAITERS];
+    int32_t verified_pids[NT_VERIFIED_PIDS];
     int nverified = 0;
     int32_t me = nt_mypid();
     int64_t ret = 0;
@@ -1183,13 +1220,17 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
             uint32_t need_b[NT_BUCKETS], nneed = nheld;
             memcpy(need_b, held_b, nheld * sizeof held_b[0]);
             int expanded = 0;
+            int allow_live_cache = (type == NT_EVENT && o->a != 0);
+            uint32_t now_tick = allow_live_cache ? nt_now_tick() : 0;
 
             for (uint32_t lid = o->wait_head; lid; lid = link_ptr(lid)->next) {
                 struct nt_wlink *l = link_ptr(lid);
                 uint32_t wi = link_wi(lid);
                 struct nt_waiter *w = waiter(wi);
                 int32_t wpid = w->pid;
-                if (wpid && wpid != me && nprobes < 8 && nverified < (int)NT_WAITERS) {
+                int use_cache = allow_live_cache && !(l->flags & NT_WLINK_ALL);
+                if (wpid && wpid != me && nprobes < 8 && nverified < NT_VERIFIED_PIDS &&
+                    !(use_cache && nt_pid_cached_alive(wpid, now_tick))) {
                     int seen = 0;
                     for (int i = 0; i < nverified && !seen; i++)
                         if (verified_pids[i] == wpid) seen = 1;
@@ -1208,11 +1249,15 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
              * Also never fall through to wake_all_on_obj while expanded != 0. */
             if (nprobes > 0 || expanded) {
                 buckets_unlock(held_b, nheld);
+                uint32_t probe_tick = allow_live_cache ? nt_now_tick() : 0;
                 for (int i = 0; i < nprobes; i++) {
                     if (kill((pid_t)probes[i], 0) < 0 && errno == ESRCH) {
+                        nt_pid_cache_drop(probes[i]);
                         reap_dead_pid(probes[i]);
-                    } else if (nverified < (int)NT_WAITERS) {
-                        verified_pids[nverified++] = probes[i];
+                    } else {
+                        if (allow_live_cache) nt_pid_cache_alive(probes[i], probe_tick);
+                        if (nverified < NT_VERIFIED_PIDS)
+                            verified_pids[nverified++] = probes[i];
                     }
                 }
                 if (expanded) {
@@ -1400,6 +1445,7 @@ void sig_ntsync_host_exit(void)
 {
     if (!g_nt) return;
     pid_t me = nt_mypid();
+    nt_pid_cache_drop((int32_t)me);
     pthread_mutex_lock(&g_files_lock);
     wait_all_lock();
     for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
@@ -1422,5 +1468,6 @@ void sig_ntsync_host_exit(void)
 void sig_ntsync_fork_child(void)
 {
     atomic_store_explicit(&g_nt_pid, 0, memory_order_relaxed);
+    memset((void *)g_live_cache, 0, sizeof g_live_cache);
     pthread_mutex_init(&g_files_lock, NULL);
 }

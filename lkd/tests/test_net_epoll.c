@@ -453,6 +453,26 @@ LT_TEST(many_fds)
     SC(T, close, ep);
 }
 
+LT_TEST(level_triggered_out_rdhup_on_peer_shut_wr)
+{
+    int ep = (int)SC(T, epoll_create1, 0);
+    int32_t sv[2];
+    LT_EQ(SC(T, socketpair, LX_AF_UNIX, LX_SOCK_STREAM, 0, P(sv)), 0);
+    LT_EQ(ctl(ep, LX_EPOLL_CTL_ADD, sv[0], LX_EPOLLOUT | LX_EPOLLRDHUP, 42), 0);
+    struct lx_epoll_event ev[2];
+    LT_EQ(wait_ms(ep, ev, 2, 1000), 1);
+    LT_EQ(ev[0].events, LX_EPOLLOUT);
+    /* Peer half-closes write side: EVFILT_READ (EV_CLEAR via regs&4) fires EV_EOF,
+     * while EVFILT_WRITE is also registered; RDHUP must still be reported alongside OUT. */
+    SC(T, shutdown, sv[1], 1);
+    LT_EQ(wait_ms(ep, ev, 2, 1000), 1);
+    LT_EQ(ev[0].data, 42);
+    LT_EQ(ev[0].events, LX_EPOLLOUT | LX_EPOLLRDHUP);
+    SC(T, close, sv[1]);
+    SC(T, close, sv[0]);
+    SC(T, close, ep);
+}
+
 int main(void)
 {
     make_tmpdir(ROOT, sizeof ROOT, "netep");
@@ -477,6 +497,7 @@ int main(void)
     LT_RUN(nested_epoll);
     LT_RUN(fork_rebuilds_set);
     LT_RUN(many_fds);
+    LT_RUN(level_triggered_out_rdhup_on_peer_shut_wr);
     rm_rf(ROOT);
     return lt_finish();
 }

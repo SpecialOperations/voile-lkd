@@ -509,9 +509,7 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t 
         if (!(v->vflags & VF_HOSTSHARED)) {
             uint64_t is = HP_UP(s), ie = HP_DOWN(e);
             if (is < ie) {
-#ifdef MADV_PAGEOUT
-                (void)madvise(mm_h(is), ie - is, MADV_PAGEOUT);
-#endif
+                (void)madvise(mm_h(is), ie - is, MADV_DONTNEED);
             }
         }
         return 0;

@@ -1028,6 +1028,40 @@ LT_TEST(private_embedded_fast_eagain_and_requeue)
     LT_EQ(wt.ret, 0);
 }
 
+LT_TEST(mixed_private_shared_waitv_wake)
+{
+    _Atomic uint32_t *pg = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    LT_CHECK(pg != MAP_FAILED);
+    shm_base = P(pg);
+    lkd_futex_set_key_fn(shared_key);
+    lkd_task *t = g_main;
+    static _Atomic uint32_t pw = 0;
+    atomic_store(&pw, 0);
+    atomic_store(&pg[0], 0);
+    struct lx_futex_waitv vec[2] = {
+        { 0, P(&pw), 2 | FPRIV, 0 },
+        { 0, P(&pg[0]), 2, 0 },
+    };
+    struct wv_thread wt = { .t = fake_make_thread(t), .v = vec, .n = 2 };
+    atomic_init(&wt.done, 0);
+    pthread_t th;
+    pthread_create(&th, NULL, wv_main, &wt);
+    usleep(15000);
+    LT_EQ(atomic_load(&wt.done), 0);
+    /* Waking the private futex inside a mixed private+shared waitv (shared sleeper slot) must
+     * wake via sig_shared_sleeper_kick immediately (well below the 50 ms shared slice). */
+    int64_t t0 = lkd_host_mono_ns();
+    atomic_store(&pw, 1);
+    LT_EQ(fx(t, &pw, LX_FUTEX_WAKE | FPRIV, 1, 0, NULL, 0), 1);
+    pthread_join(th, NULL);
+    int64_t dt = lkd_host_mono_ns() - t0;
+    LT_EQ(wt.ret, 0);
+    LT_CHECK(dt < 30000000ll);
+    lkd_task_put(wt.t);
+    lkd_futex_set_key_fn(NULL);
+    munmap((void *)pg, 16384);
+}
+
 int main(void)
 {
     LT_EQ(fake_engine_init(), 0);
@@ -1051,5 +1085,6 @@ int main(void)
     LT_RUN(private_requeue_and_wake_op_stress);
     LT_RUN(far_future_timeout_no_overflow);
     LT_RUN(private_embedded_fast_eagain_and_requeue);
+    LT_RUN(mixed_private_shared_waitv_wake);
     return lt_finish();
 }

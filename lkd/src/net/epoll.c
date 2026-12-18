@@ -460,7 +460,11 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
     struct ep *ep = eo->priv;
     int n = 0;
     struct kevent kev[EP_KEV_BATCH];
-    struct { uint32_t slot, gen; } cand[EP_KEV_BATCH + 1];
+    struct {
+        uint32_t slot, gen;
+        short hrev;
+        uint8_t seen_filters; /* bit 0: READ, bit 1: WRITE */
+    } cand[EP_KEV_BATCH];
 
     /* 1. items the wait source cannot signal completely */
     if (atomic_load_explicit(&ep->npoll_only, memory_order_acquire) != 0) {
@@ -491,30 +495,64 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
         if (n >= max) return n;
     }
 
-    /* 2. kqueue candidates */
+    /* 2. kqueue candidates: coalesce filters per (slot, gen) and synthesize short hrev to avoid per-fd poll() */
     struct timespec zero = { 0, 0 };
     int kn = kevent(ep_kq(eo), NULL, 0, kev, EP_KEV_BATCH, &zero);
     if (kn <= 0) return n;
-    for (int k = 0; k < kn && n < max; k++) {
+    int ncand = 0;
+    for (int k = 0; k < kn; k++) {
         if (kev[k].flags & EV_ERROR) continue;
         uint64_t ud = (uint64_t)(uintptr_t)kev[k].udata;
         uint32_t slot = (uint32_t)ud, gen = (uint32_t)(ud >> 32);
-        int dup = 0;
-        for (int j = 0; j < k; j++) if (cand[j].slot == slot && cand[j].gen == gen) dup = 1;
-        cand[k].slot = slot;
-        cand[k].gen = gen;
-        if (dup) continue;
+        short h = 0;
+        uint8_t sf = 0;
+        if (kev[k].filter == EVFILT_READ) {
+            sf = 1;
+            if (kev[k].data > 0 || !(kev[k].flags & EV_EOF)) h |= POLLIN;
+            if (kev[k].flags & EV_EOF) {
+                h |= POLLHUP;
+                if (kev[k].fflags) h |= POLLERR;
+            }
+        } else if (kev[k].filter == EVFILT_WRITE) {
+            sf = 2;
+            if (!(kev[k].flags & EV_EOF) || kev[k].data > 0) h |= POLLOUT;
+            if (kev[k].flags & EV_EOF) {
+                h |= POLLHUP;
+                if (kev[k].fflags) h |= POLLERR;
+            }
+        }
+        int found = -1;
+        for (int j = 0; j < ncand; j++) {
+            if (cand[j].slot == slot && cand[j].gen == gen) { found = j; break; }
+        }
+        if (found >= 0) {
+            cand[found].hrev |= h;
+            cand[found].seen_filters |= sf;
+        } else {
+            cand[ncand].slot = slot;
+            cand[ncand].gen = gen;
+            cand[ncand].hrev = h;
+            cand[ncand].seen_filters = sf;
+            ncand++;
+        }
+    }
+    for (int k = 0; k < ncand && n < max; k++) {
+        uint32_t slot = cand[k].slot, gen = cand[k].gen;
         net_lock();
         struct ep_item *it = slot < ep->nslots ? ep->slots[slot] : NULL;
         if (!it || it->gen != gen || it->disabled || it->poll_only) { net_unlock(); continue; }
         lkd_fdobj *ob = it->obj;
         uint32_t ev = it->events;
         uint64_t data = it->data;
+        int regs = it->regs;
         int rc = atomic_load(&ob->refs);
         while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
         net_unlock();
         if (rc <= 0) continue;
-        uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
+        int have_h = !(ev & LX_POLLPRI) &&
+                     !((regs & 3) == 3 && cand[k].seen_filters != 3 &&
+                       ((ev & LX_EPOLLET) || (regs & 4) || kn == EP_KEV_BATCH));
+        uint32_t r = net_obj_revents(ob, ev, cand[k].hrev, have_h) & (ev | EP_LEVEL_MASK);
         lkd_fdobj_put(ob);
         if (!r) continue;
         out[n].events = r;

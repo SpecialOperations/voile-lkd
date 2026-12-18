@@ -231,6 +231,7 @@ void lkd_task_put(lkd_task *t);
 lkd_task *lkd_task_lookup(int32_t tid);
 /* Any process of the family. Returns 0 and fills *out, or -LX_ESRCH. */
 int lkd_proc_lookup(int32_t pid, lkd_proc_info *out);
+int lkd_proc_find_by_host_pid(int32_t host_pid, lkd_proc_info *out);
 int lkd_tid_lookup(int32_t tid, lkd_tid_info *out);
 /* All processes (live and zombie), ascending pid; fills up to max entries, returns the count. */
 int lkd_proc_list(lkd_proc_info *out, int max);

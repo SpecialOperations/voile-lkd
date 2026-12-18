@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -273,6 +274,7 @@ static BOOL g_voice_processing;
 static BOOL g_headless;
 static BOOL g_low_latency;
 static BOOL g_immediate_present = YES;
+static BOOL g_immediate_present_env_off;
 static BOOL g_present_immediate_env;
 static BOOL g_display_sync_disabled;
 static int g_frame_rate_cap = -1; /* -1 unset, 0 uncapped, >0 Hz cap */
@@ -364,18 +366,29 @@ static BOOL g_probe_have_last;
 static double g_probe_noise;
 
 static void probe_signature(WsdBuffer *b, float *sig) {
-  for (int gy = 0; gy < PROBE_GY; gy++)
+  const uint8_t *cpu = b.cpu;
+  uint32_t w = b.width, h = b.height, stride = b.stride;
+  if (!cpu || !w || !h) return;
+  for (int gy = 0; gy < PROBE_GY; gy++) {
+    uint32_t y0 = (uint32_t)((gy + 0.5) * h / PROBE_GY);
+    uint32_t y1 = y0 + 2, y2 = y0 + 4, y3 = y0 + 6;
+    const uint8_t *r0 = cpu + (size_t)MIN(y0, h - 1) * stride;
+    const uint8_t *r1 = cpu + (size_t)MIN(y1, h - 1) * stride;
+    const uint8_t *r2 = cpu + (size_t)MIN(y2, h - 1) * stride;
+    const uint8_t *r3 = cpu + (size_t)MIN(y3, h - 1) * stride;
     for (int gx = 0; gx < PROBE_GX; gx++) {
-      uint32_t x0 = (uint32_t)((gx + 0.5) * b.width / PROBE_GX), y0 = (uint32_t)((gy + 0.5) * b.height / PROBE_GY);
+      uint32_t x0 = (uint32_t)((gx + 0.5) * w / PROBE_GX);
       float acc = 0;
-      for (int dy = 0; dy < 4; dy++)
-        for (int dx = 0; dx < 4; dx++) {
-          uint32_t x = MIN(x0 + dx * 2, b.width - 1), y = MIN(y0 + dy * 2, b.height - 1);
-          const uint8_t *px = b.cpu + (size_t)y * b.stride + (size_t)x * 4;
-          acc += px[0] + px[1] + px[2];
-        }
+      for (int dx = 0; dx < 4; dx++) {
+        size_t off = (size_t)MIN(x0 + (uint32_t)dx * 2, w - 1) * 4;
+        acc += r0[off] + r0[off + 1] + r0[off + 2];
+        acc += r1[off] + r1[off + 1] + r1[off + 2];
+        acc += r2[off] + r2[off + 1] + r2[off + 2];
+        acc += r3[off] + r3[off + 1] + r3[off + 2];
+      }
       sig[gy * PROBE_GX + gx] = acc / 48.0f;
     }
+  }
 }
 
 static double probe_diff(const float *a, const float *b) {
@@ -452,11 +465,14 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 @property MTLPixelFormat fgFormat;
 @property int fgCurSlot;
 @property BOOL fgHasHistory, fgResetHistory, fgRealPending, fgActive;
-@property int fgSlowStreak, fgFastStreak;
-@property uint64_t fgLastFrameNs, fgSmoothIntervalNs, fgInterpTickNs;
+@property int fgSlowStreak, fgFastStreak, fgTooSlowStreak;
+@property uint64_t fgLastFrameNs, fgLastClientNs, fgSmoothIntervalNs, fgInterpTickNs, fgCooldownUntilNs;
 @property NSUInteger fgPresented;
 @property uint64_t fgGpuSumNs;
+@property double fgGpuEmaNs;
 @property uint32_t fgGpuCount;
+@property uint64_t occludedDrainNs;
+@property BOOL occludedTimerPending;
 /* pending (mailbox) frame */
 @property(strong) WsdBuffer *pendingBuffer;
 /* last encoded buffer, shown again (without events) when its frame was never displayed, e.g. the first frame
@@ -1741,14 +1757,20 @@ static void apply_cursor(void) {
  * windows, on activation and on key; never over another app's window. The pointer is looked up at most every 100 ms:
  * that asks the window server, and moves come up to a thousand times a second. */
 static void reassert_cursor_hide(void) {
-  static uint64_t last;
-  uint64_t now = now_ns();
-  if (!g_cursor_hidden || !NSApp.active || now - last < 100 * NSEC_PER_MSEC) return;
-  last = now;
+  if (!g_cursor_hidden || !NSApp.active) return;
   if (!pointer_over_content()) return;
   [shown_cursor() set];
   [NSCursor unhide];
   [NSCursor hide];
+}
+
+static void reassert_cursor_hide_motion(void) {
+  static uint64_t last;
+  uint64_t now = now_ns();
+  if (!g_cursor_hidden || !NSApp.active || now - last < 2000 * NSEC_PER_MSEC) return;
+  last = now;
+  if (!pointer_over_content()) return;
+  [shown_cursor() set];
 }
 
 /* WSD_STYLE_* to an AppKit style mask: a titled window gets the macOS title bar and buttons; borderless otherwise
@@ -1887,7 +1909,7 @@ static CAMetalLayer *make_metal_layer(void) {
 - (void)otherMouseUp:(NSEvent *)e { [self button:e which:(uint32_t)e.buttonNumber down:NO]; }
 - (void)motion:(NSEvent *)e {
   WsdWindow *w = self.ww;
-  if (self.window.keyWindow) reassert_cursor_hide();
+  if (self.window.keyWindow && !(w.relative && g_relative_global)) reassert_cursor_hide_motion();
   CGPoint jump = CGPointZero; /* g_warp_jump, when this is the first move after the warp */
   if (e.timestamp > g_warp_time) {
     jump = g_warp_jump;
@@ -1937,7 +1959,13 @@ static CAMetalLayer *make_metal_layer(void) {
 - (void)mouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self motion:e]; }
-- (void)cursorUpdate:(NSEvent *)e { [shown_cursor() set]; }
+- (void)cursorUpdate:(NSEvent *)e {
+  [shown_cursor() set];
+  if (g_cursor_hidden) reassert_cursor_hide();
+}
+- (void)mouseEntered:(NSEvent *)e {
+  if (g_cursor_hidden) reassert_cursor_hide();
+}
 - (void)scrollWheel:(NSEvent *)e {
   uint32_t flags = e.hasPreciseScrollingDeltas ? WSD_WHEEL_PRECISE : 0;
   if (flags) {
@@ -2175,6 +2203,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       if (o.overlaySublayer.superlayer) [o.overlaySublayer removeFromSuperlayer];
       o.layer = self.layer;
       self.layer.frame = self.view.bounds;
+      self.layer.framebufferOnly = YES;
       self.layer.maximumDrawableCount = g_overlay_max_drawables;
       self.layer.displaySyncEnabled = !should_disable_display_sync();
       double backing = self.window.backingScaleFactor > 0.0 ? self.window.backingScaleFactor : 1.0;
@@ -2197,9 +2226,12 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         o.layer = o.overlaySublayer;
+        o.overlaySublayer.framebufferOnly = !g_spatial_upscale;
         if (!o.overlaySublayer.superlayer) [self.view.layer addSublayer:o.overlaySublayer];
         [CATransaction commit];
         [self refreshOverlayFrame];
+      } else {
+        o.overlaySublayer.framebufferOnly = !g_spatial_upscale;
       }
     }
     if (changed) {
@@ -2306,6 +2338,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 - (void)windowDidChangeOcclusionState:(NSNotification *)n {
   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
+  if (shown) [self tick:nil];
 }
 /* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
 - (void)windowDidMiniaturize:(NSNotification *)n {
@@ -2488,10 +2521,14 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   self.fgActive = NO;
   self.fgSlowStreak = 0;
   self.fgFastStreak = 0;
+  self.fgTooSlowStreak = 0;
   self.fgLastFrameNs = 0;
+  self.fgLastClientNs = 0;
   self.fgSmoothIntervalNs = 0;
   self.fgInterpTickNs = 0;
+  self.fgCooldownUntilNs = 0;
   self.fgGpuSumNs = 0;
+  self.fgGpuEmaNs = 0.0;
   self.fgGpuCount = 0;
 }
 
@@ -2611,19 +2648,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       return;
     }
   }
-  MTLTextureDescriptor *output = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:descriptor.outputTextureFormat
-                             width:descriptor.outputWidth height:descriptor.outputHeight mipmapped:NO];
-  output.storageMode = MTLStorageModePrivate;
-  output.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
-  self.spatialOutput = [g_dev newTextureWithDescriptor:output];
-  if (!self.spatialOutput) {
-    self.spatialInput = nil;
-    LOG("window %u: MetalFX Spatial output allocation failed; using linear presentation", self.windowId);
-    return;
-  }
   self.spatialDirectInput = directInput;
   if (!directInput) scaler.colorTexture = self.spatialInput;
-  scaler.outputTexture = self.spatialOutput;
   scaler.inputContentWidth = bufWidth;
   scaler.inputContentHeight = bufHeight;
   self.spatialScaler = scaler;
@@ -2633,13 +2659,58 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       directInput ? "direct" : "private-copy");
 }
 
+- (int)maxInFlightDrawables {
+  int maxD = (int)self.layer.maximumDrawableCount;
+  return (self.nPresented > 0 && maxD >= 2) ? (maxD - 1) : maxD;
+}
+
+- (double)windowMaxHz {
+  NSScreen *winScreen = self.window.screen;
+  return MAX((double)(winScreen ? winScreen.maximumFramesPerSecond : primary_screen_metrics().maximumFramesPerSecond), 60.0);
+}
+
+- (BOOL)immediatePresentEnabled {
+  if (g_immediate_present_env_off) return NO;
+  if (g_frame_rate_cap > 0) return g_frame_rate_cap >= (int)lround([self windowMaxHz]);
+  return g_immediate_present;
+}
+
+- (BOOL)canPresentImmediately {
+  return [self immediatePresentEnabled] && self.inFlightGpuBuffers == 0 &&
+         self.unpresentedDrawables < [self maxInFlightDrawables] && !self.fgRealPending &&
+         self.window.visible && (self.window.occlusionState & NSWindowOcclusionStateVisible);
+}
+
+- (void)scheduleOccludedDrain {
+  if (self.occludedTimerPending) return;
+  self.occludedTimerPending = YES;
+  __weak WsdWindow *ww = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    WsdWindow *sw = ww;
+    if (!sw) return;
+    sw.occludedTimerPending = NO;
+    if (sw.pendingBuffer) [sw tickPlane];
+  });
+}
+
+- (void)disengageFrameGen {
+  self.fgActive = NO;
+  self.fgSlowStreak = 0;
+  self.fgFastStreak = 0;
+  self.fgTooSlowStreak = 0;
+  self.fgHasHistory = NO;
+  self.fgResetHistory = YES;
+  self.fgRealPending = NO;
+  self.fgGpuEmaNs = 0.0;
+}
+
 - (void)tickPlane {
   WsdBuffer *b = self.pendingBuffer;
   BOOL redisplay = NO;
   BOOL presentHeldReal = NO;
+  BOOL skipHeldFrameGen = NO;
   uint64_t tick_ns = now_ns();
-  NSScreen *winScreen = self.window.screen;
-  double maxHz = MAX((double)(winScreen ? winScreen.maximumFramesPerSecond : primary_screen_metrics().maximumFramesPerSecond), 60.0);
+  double maxHz = [self windowMaxHz];
   double refreshNs = 1e9 / maxHz;
 
   if (!b && g_frame_gen && self.isOverlay && self.fgRealPending && self.fgHasHistory) {
@@ -2659,10 +2730,25 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   }
   if ((!b && !presentHeldReal) || !self.window.visible) return;
   /* A window macOS does not show (covered, on another Space, the screen locked) has its drawables no longer taken:
-   * nextDrawable would hold the main queue up to a second, and every message and buffer release with it (2026-10-22:
-   * a Space switch held Rocket League's frames, Neptune reported its swapchain occluded, and the game never presented
-   * again, Obelisk issue #14). The frame stays pending until the window shows again; a newer one still replaces it. */
-  if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+   * drain pendingBuffer at ~30 Hz with presented_ns=0 so latch-paced clients never deadlock while occluded. */
+  if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    if (b && !redisplay) {
+      if (tick_ns - self.occludedDrainNs >= 33 * NSEC_PER_MSEC) {
+        self.occludedDrainNs = tick_ns;
+        uint64_t serial = self.pendingSerial;
+        struct wsd_ev_presented ev = {self.windowId, b.bufferId, serial, self.pendingClientNs,
+                                      self.pendingReceivedNs, tick_ns, 0, self.replaced, 0};
+        self.pendingBuffer = nil;
+        self.replaced = 0;
+        [self signalPendingEventIfAny];
+        [self sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+        [self releaseBuffer:b serial:serial shown:NO];
+      } else {
+        [self scheduleOccludedDrain];
+      }
+    }
+    return;
+  }
 
   NSUInteger srcWidth = presentHeldReal ? self.fgWidth : b.width;
   NSUInteger srcHeight = presentHeldReal ? self.fgHeight : b.height;
@@ -2672,7 +2758,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   double wantScale = (direct || upscaling) ? self.window.backingScaleFactor : backing_scale(self.window);
   if (wantScale > 0.0 && fabs(self.layer.contentsScale - wantScale) > 1e-6) self.layer.contentsScale = wantScale;
   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
-  if (self.unpresentedDrawables >= (int)self.layer.maximumDrawableCount) return;
+  BOOL wantFBOnly = !(g_spatial_upscale && self.isOverlay && !direct);
+  if (self.layer.framebufferOnly != wantFBOnly) self.layer.framebufferOnly = wantFBOnly;
+  if (self.unpresentedDrawables >= [self maxInFlightDrawables]) return;
   id<CAMetalDrawable> d = [self.layer nextDrawable];
   if (!d) return; /* keep it pending */
 
@@ -2683,6 +2771,10 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   } else if (redisplay) {
     self.redisplay = NO;
   } else {
+    if (g_frame_gen && self.isOverlay && self.fgRealPending) {
+      self.fgRealPending = NO;
+      skipHeldFrameGen = YES;
+    }
     self.pendingBuffer = nil;
     waitEv = self.pendingWaitEvent; waitVal = self.pendingWaitValue;
     sigEv = self.pendingSignalEvent; sigVal = self.pendingSignalValue;
@@ -2699,53 +2791,55 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   BOOL ranFrameGen = NO;
 
   if (!presentHeldReal && !redisplay && g_frame_gen && self.isOverlay) {
-    uint64_t prevLastNs = self.fgLastFrameNs;
-    uint64_t dtNs = prevLastNs && tick_ns > prevLastNs ? (tick_ns - prevLastNs) : 0;
+    uint64_t clientNs = self.pendingClientNs;
+    uint64_t dtNs = 0;
+    if (clientNs && self.fgLastClientNs && clientNs > self.fgLastClientNs) {
+      dtNs = clientNs - self.fgLastClientNs;
+    } else if (self.fgLastFrameNs && tick_ns > self.fgLastFrameNs) {
+      dtNs = tick_ns - self.fgLastFrameNs;
+    }
     uint64_t smoothNs = self.fgSmoothIntervalNs;
     if (dtNs > 0 && dtNs < 250000000ULL) {
       smoothNs = smoothNs ? (uint64_t)(smoothNs * 0.8 + dtNs * 0.2) : dtNs;
     }
     BOOL longGap = dtNs == 0 || dtNs >= 250000000ULL;
-    BOOL isSlow = NO, isFast = NO;
+    BOOL isSlow = NO, isFast = NO, isTooSlow = NO;
     if (!longGap) {
       if (maxHz <= 61.0 && !g_frame_gen_force) {
         /* On 60 Hz panels, only engage FrameGen when base framerate is 25-45 fps (22.2-40 ms)
          * so 48-60 fps fluctuations never thrash optical flow or add 16.7 ms holdback. */
         isSlow = (double)dtNs >= refreshNs * 1.333 && dtNs <= 40000000ULL;
         isFast = (double)dtNs <= refreshNs * 1.20;
+        isTooSlow = dtNs > 40000000ULL;
       } else {
         isSlow = (double)dtNs >= refreshNs * 1.35;
         isFast = (double)dtNs <= refreshNs * 1.20;
       }
     }
+    BOOL gpuOverBudget = !g_frame_gen_force && self.fgGpuEmaNs > 0.55 * refreshNs;
     if (!self.fgActive) {
-      if (isSlow) {
+      if (isSlow && !gpuOverBudget && tick_ns >= self.fgCooldownUntilNs) {
         if (++self.fgSlowStreak >= 3) {
           self.fgActive = YES;
           self.fgSlowStreak = 0;
           self.fgFastStreak = 0;
+          self.fgTooSlowStreak = 0;
         }
       } else {
         self.fgSlowStreak = 0;
       }
-    } else if (longGap) {
-      self.fgActive = NO;
-      self.fgSlowStreak = 0;
+    } else if (longGap || gpuOverBudget) {
+      if (gpuOverBudget) self.fgCooldownUntilNs = tick_ns + 5 * NSEC_PER_SEC;
+      [self disengageFrameGen];
+    } else if (isTooSlow) {
       self.fgFastStreak = 0;
-      self.fgHasHistory = NO;
-      self.fgResetHistory = YES;
-      self.fgRealPending = NO;
+      if (++self.fgTooSlowStreak >= 3) [self disengageFrameGen];
     } else if (isFast) {
-      if (++self.fgFastStreak >= 12) {
-        self.fgActive = NO;
-        self.fgSlowStreak = 0;
-        self.fgFastStreak = 0;
-        self.fgHasHistory = NO;
-        self.fgResetHistory = YES;
-        self.fgRealPending = NO;
-      }
+      self.fgTooSlowStreak = 0;
+      if (++self.fgFastStreak >= 12) [self disengageFrameGen];
     } else {
       self.fgFastStreak = 0;
+      self.fgTooSlowStreak = 0;
     }
 
     if (!self.fgActive) {
@@ -2766,7 +2860,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
                destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
           [copy endEncoding];
 
-          if (self.fgHasHistory && !longGap) {
+          if (!skipHeldFrameGen && self.fgHasHistory && !longGap) {
             fi.prevColorTexture = prevTex;
             fi.colorTexture = nextTex;
             fi.outputTexture = self.fgOutput;
@@ -2779,7 +2873,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
             source = self.fgOutput;
             ranFrameGen = YES;
           } else {
-            self.fgResetHistory = YES;
+            self.fgResetHistory = !skipHeldFrameGen;
             self.fgRealPending = NO;
             source = nextTex;
           }
@@ -2789,11 +2883,13 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       }
     }
     self.fgLastFrameNs = tick_ns;
+    if (clientNs) self.fgLastClientNs = clientNs;
     self.fgSmoothIntervalNs = smoothNs;
   }
 
   id<MTLTexture> presented = source;
   id<MTLFXSpatialScaler> scaler = nil;
+  BOOL scaledDirectToDrawable = NO;
   if (g_spatial_upscale && self.isOverlay) {
     [self prepareSpatialScalerForTexture:source width:srcWidth height:srcHeight
                                   output:CGSizeMake(d.texture.width, d.texture.height)];
@@ -2821,29 +2917,59 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         }
       }
       if (scaler) {
-        [scaler encodeToCommandBuffer:cb];
-        presented = self.spatialOutput;
+        BOOL canDirectOutput = !d.texture.framebufferOnly &&
+                               d.texture.pixelFormat == scaler.outputTextureFormat &&
+                               d.texture.width == scaler.outputWidth &&
+                               d.texture.height == scaler.outputHeight &&
+                               (d.texture.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage;
+        if (canDirectOutput) {
+          scaler.outputTexture = d.texture;
+          [scaler encodeToCommandBuffer:cb];
+          scaler.outputTexture = nil;
+          if (self.spatialDirectInput) scaler.colorTexture = nil;
+          scaledDirectToDrawable = YES;
+        } else {
+          if (!self.spatialOutput) {
+            MTLTextureDescriptor *output = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:scaler.outputTextureFormat
+                                       width:scaler.outputWidth height:scaler.outputHeight mipmapped:NO];
+            output.storageMode = MTLStorageModePrivate;
+            output.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+            self.spatialOutput = [g_dev newTextureWithDescriptor:output];
+          }
+          if (self.spatialOutput) {
+            scaler.outputTexture = self.spatialOutput;
+            [scaler encodeToCommandBuffer:cb];
+            scaler.outputTexture = nil;
+            if (self.spatialDirectInput) scaler.colorTexture = nil;
+            presented = self.spatialOutput;
+          } else {
+            if (self.spatialDirectInput) scaler.colorTexture = nil;
+            scaler = nil;
+          }
+        }
       }
     }
   }
-  if (!d.texture.framebufferOnly &&
-      presented.width == d.texture.width && presented.height == d.texture.height &&
-      presented.pixelFormat == d.texture.pixelFormat) {
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromTexture:presented sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(presented.width, presented.height, 1) toTexture:d.texture
-         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-  } else {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = d.texture;
-    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:g_pipe];
-    [enc setFragmentTexture:presented atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
+  if (!scaledDirectToDrawable) {
+    if (!d.texture.framebufferOnly &&
+        presented.width == d.texture.width && presented.height == d.texture.height &&
+        presented.pixelFormat == d.texture.pixelFormat) {
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      [blit copyFromTexture:presented sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(presented.width, presented.height, 1) toTexture:d.texture
+           destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [blit endEncoding];
+    } else {
+      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = d.texture;
+      rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+      [enc setRenderPipelineState:g_pipe];
+      [enc setFragmentTexture:presented atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc endEncoding];
+    }
   }
 
   struct wsd_ev_presented ev = {self.windowId, b ? b.bufferId : 0, b ? self.pendingSerial : 0,
@@ -2903,6 +3029,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         sw.redisplay = YES;
       }
       if (b && !redisplay) [weakSelf sendEvent:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
+      if (sw && sw.pendingBuffer && [sw immediatePresentEnabled] && !sw.fgRealPending) [sw tickPlane];
     });
   }];
   if (sigEv) [cb encodeSignalEvent:sigEv value:sigVal];
@@ -2935,6 +3062,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         if (scaler) g_spatial_upscale = NO;
       } else if (gpuNs && sw) {
         if (ranFrameGen) {
+          if (sw.fgActive)
+            sw.fgGpuEmaNs = sw.fgGpuEmaNs > 0.0 ? (sw.fgGpuEmaNs * 0.8 + (double)gpuNs * 0.2) : (double)gpuNs;
           sw.fgGpuSumNs += gpuNs;
           if (++sw.fgGpuCount == 120) {
             PERF_LOG("window %u: MetalFX FrameGen 120 generated frames (%lux%lu -> %lux%lu%s), GPU avg %.2f ms",
@@ -2957,10 +3086,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         }
       }
       if (b && !redisplay && sw) [sw releaseBuffer:b serial:serial shown:YES];
-      if (g_immediate_present && sw && sw.isOverlay && sw.pendingBuffer &&
-          sw.inFlightGpuBuffers == 0 && sw.unpresentedDrawables < (int)sw.layer.maximumDrawableCount &&
-          !sw.fgRealPending && sw.window.visible &&
-          (sw.window.occlusionState & NSWindowOcclusionStateVisible)) {
+      if (sw && sw.isOverlay && sw.pendingBuffer && [sw canPresentImmediately]) {
         [sw tickPlane];
       }
     });
@@ -3145,6 +3271,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     o.client = self.client;
     o.window = self.window;
     o.overlaySublayer = make_metal_layer();
+    o.overlaySublayer.framebufferOnly = !(g_spatial_upscale && !self.directScanout);
     o.overlaySublayer.maximumDrawableCount = g_overlay_max_drawables;
     o.overlaySublayer.contentsScale = s.x;
     o.layer = o.overlaySublayer;
@@ -3220,14 +3347,50 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
 }
 
 @implementation WsdClient
+- (void)ensureWriteSource {
+  if (self.writeSrc) return;
+  self.writeSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, self.fd, 0, dispatch_get_main_queue());
+  __weak WsdClient *ws = self;
+  dispatch_source_set_event_handler(self.writeSrc, ^{
+    WsdClient *s = ws;
+    [s flush];
+    if (s && !s.outbuf.length && s.writeSrc) { dispatch_source_cancel(s.writeSrc); s.writeSrc = nil; }
+  });
+  dispatch_resume(self.writeSrc);
+}
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
   if (self.dead) return;
-  uint32_t total = n + (uint32_t)extra.length;
+  uint32_t extraLen = (uint32_t)extra.length;
+  uint32_t total = n + extraLen;
   if (total > WSD_MAX_PAYLOAD) return;
   struct wsd_hdr h = {type, total};
+  if (self.outbuf.length == 0) {
+    struct iovec iov[3];
+    int niov = 0;
+    iov[niov++] = (struct iovec){&h, sizeof(h)};
+    if (n) iov[niov++] = (struct iovec){(void *)p, n};
+    if (extraLen) iov[niov++] = (struct iovec){(void *)extra.bytes, extraLen};
+    ssize_t r;
+    do {
+      r = writev(self.fd, iov, niov);
+    } while (r < 0 && errno == EINTR);
+    if (r == (ssize_t)(sizeof(h) + total)) return;
+    if (r < 0 && errno != EAGAIN) { [self close]; return; }
+    size_t skip = r > 0 ? (size_t)r : 0;
+    for (int i = 0; i < niov; i++) {
+      if (skip >= iov[i].iov_len) {
+        skip -= iov[i].iov_len;
+      } else {
+        [self.outbuf appendBytes:(const uint8_t *)iov[i].iov_base + skip length:iov[i].iov_len - skip];
+        skip = 0;
+      }
+    }
+    [self ensureWriteSource];
+    return;
+  }
   [self.outbuf appendBytes:&h length:sizeof(h)];
   if (n) [self.outbuf appendBytes:p length:n];
-  if (extra.length) [self.outbuf appendData:extra];
+  if (extraLen) [self.outbuf appendData:extra];
   if (self.outbuf.length > (8u << 20)) { /* client stopped reading */
     LOG("client %d output backlog over 8 MiB, dropping it", self.pid);
     [self close];
@@ -3242,17 +3405,9 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
       [self.outbuf replaceBytesInRange:NSMakeRange(0, (NSUInteger)r) withBytes:NULL length:0];
       continue;
     }
+    if (r < 0 && errno == EINTR) continue;
     if (r < 0 && errno == EAGAIN) {
-      if (!self.writeSrc) {
-        self.writeSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, self.fd, 0, dispatch_get_main_queue());
-        __weak WsdClient *ws = self;
-        dispatch_source_set_event_handler(self.writeSrc, ^{
-          WsdClient *s = ws;
-          [s flush];
-          if (s && !s.outbuf.length && s.writeSrc) { dispatch_source_cancel(s.writeSrc); s.writeSrc = nil; }
-        });
-        dispatch_resume(self.writeSrc);
-      }
+      [self ensureWriteSource];
       return;
     }
     [self close];
@@ -3360,7 +3515,8 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     /* the cursor the client set shows over the content (-cursorUpdate:) */
     [w.view addTrackingArea:[[NSTrackingArea alloc]
                                 initWithRect:NSZeroRect
-                                     options:NSTrackingCursorUpdate | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
+                                     options:NSTrackingCursorUpdate | NSTrackingMouseEnteredAndExited |
+                                             NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
                                        owner:w.view
                                     userInfo:nil]];
     [w.window makeFirstResponder:w.view];
@@ -3748,8 +3904,23 @@ static void maybe_apply_app_icon(WsdClient *client) {
         LOG("window %u: hidden and shown again within %llu ms, kept on screen", w.windowId,
             (unsigned long long)(HIDE_DELAY_NS / NSEC_PER_MSEC));
       }
-      if (m->value == 1) [NSApp activate];
+      if (m->value == 1) {
+        if (!g_ever_active) [NSApp activateIgnoringOtherApps:YES];
+        else [NSApp activate];
+      }
+      BOOL tempMoveToSpace = (m->value == 1) && (!w.window.onActiveSpace || !g_ever_active) &&
+                             !w.nativeFullscreen && !w.nativeFullscreenTransition;
+      if (tempMoveToSpace)
+        w.window.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace;
       [w orderInFront:m->value == 1];
+      if (tempMoveToSpace) {
+        __weak WsdWindow *ww = w;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          WsdWindow *sw = ww;
+          if (sw && sw.window && !sw.nativeFullscreenTransition)
+            sw.window.collectionBehavior &= ~NSWindowCollectionBehaviorMoveToActiveSpace;
+        });
+      }
       [w sendResize];
       maybe_apply_app_icon(self);
       [w logState:"show"];
@@ -3957,12 +4128,8 @@ static void maybe_apply_app_icon(WsdClient *client) {
       break;
     }
     NSTimeInterval t = NSProcessInfo.processInfo.systemUptime;
-    /* the first test input turns the probe on when WSD_LATENCY_PROBE was not set (the launcher passes a fixed
-     * environment); it arms nothing itself: the probe needs earlier frames for its base and noise */
-    if (!g_probe_enabled) {
-      g_probe_enabled = YES;
-      LOG("latency probe on (first test input)");
-    } else if (m->kind == 2 || (m->kind == 1 && m->b)) probe_arm(m->kind == 1 ? "key" : "click");
+    if (g_probe_enabled && (m->kind == 2 || (m->kind == 1 && m->b)))
+      probe_arm(m->kind == 1 ? "key" : "click");
     g_injecting = YES;
     if (m->kind == 3) {
       /* raw mouse motion (relative mode test): delta x = a - 10000, delta y = b - 10000, through the view as a real
@@ -4044,10 +4211,11 @@ static void maybe_apply_app_icon(WsdClient *client) {
     o.pendingSerial = m->present.serial;
     o.pendingClientNs = m->present.client_time_ns;
     o.pendingReceivedNs = rx;
-    if (g_immediate_present && o.inFlightGpuBuffers == 0 &&
-        o.unpresentedDrawables < (int)o.layer.maximumDrawableCount && !o.fgRealPending &&
-        o.window.visible && (o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    if ([o canPresentImmediately]) {
       [o tickPlane];
+    } else if (o.window.visible && !(o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+      if (rx - o.occludedDrainNs >= 33 * NSEC_PER_MSEC) [o tickPlane];
+      else [o scheduleOccludedDrain];
     }
     break;
   }
@@ -4092,10 +4260,11 @@ static void maybe_apply_app_icon(WsdClient *client) {
     o.pendingSerial = m->region.present.serial;
     o.pendingClientNs = m->region.present.client_time_ns;
     o.pendingReceivedNs = rx;
-    if (g_immediate_present && o.inFlightGpuBuffers == 0 &&
-        o.unpresentedDrawables < (int)o.layer.maximumDrawableCount && !o.fgRealPending &&
-        o.window.visible && (o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    if ([o canPresentImmediately]) {
       [o tickPlane];
+    } else if (o.window.visible && !(o.window.occlusionState & NSWindowOcclusionStateVisible)) {
+      if (rx - o.occludedDrainNs >= 33 * NSEC_PER_MSEC) [o tickPlane];
+      else [o scheduleOccludedDrain];
     }
     break;
   }
@@ -4253,7 +4422,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
      * window activated while another app is in front becomes key once wsd is active again. */
     if (NSApp.active) [w orderInFront:YES];
     else if (!g_ever_active) {
-      [NSApp activate];
+      [NSApp activateIgnoringOtherApps:YES];
       [w orderInFront:YES];
     } else
       g_focus_wanted = w;
@@ -4291,37 +4460,42 @@ static void maybe_apply_app_icon(WsdClient *client) {
 }
 
 - (void)readable {
-  uint8_t buf[16384];
-  char ctl[CMSG_SPACE(sizeof(int) * 4)];
-  struct iovec iov = {buf, sizeof(buf)};
-  struct msghdr mh = {0};
-  mh.msg_iov = &iov; mh.msg_iovlen = 1;
-  mh.msg_control = ctl; mh.msg_controllen = sizeof(ctl);
-  ssize_t r = recvmsg(self.fd, &mh, 0);
-  if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { [self close]; return; }
-  if (r < 0) return;
-  for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c))
-    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-      int nfd = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-      for (int i = 0; i < nfd; i++) {
-        int f;
-        memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
-        if (self.fdQueue.count >= 8) close(f); else [self.fdQueue addObject:@(f)];
-      }
+  for (int iter = 0; iter < 32 && !self.dead; iter++) {
+    uint8_t buf[16384];
+    char ctl[CMSG_SPACE(sizeof(int) * 4)];
+    struct iovec iov = {buf, sizeof(buf)};
+    struct msghdr mh = {0};
+    mh.msg_iov = &iov; mh.msg_iovlen = 1;
+    mh.msg_control = ctl; mh.msg_controllen = sizeof(ctl);
+    ssize_t r = recvmsg(self.fd, &mh, 0);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { [self close]; return; }
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break;
     }
-  [self.inbuf appendBytes:buf length:(NSUInteger)r];
-  NSUInteger off = 0;
-  while (!self.dead && self.inbuf.length - off >= sizeof(struct wsd_hdr)) {
-    struct wsd_hdr h;
-    memcpy(&h, (const uint8_t *)self.inbuf.bytes + off, sizeof(h));
-    if (h.len > WSD_MAX_PAYLOAD) { LOG("client %d: oversized message", self.pid); [self close]; return; }
-    if (self.inbuf.length - off < sizeof(h) + h.len) break;
-    uint8_t payload[WSD_MAX_PAYLOAD];
-    memcpy(payload, (const uint8_t *)self.inbuf.bytes + off + sizeof(h), h.len);
-    off += sizeof(h) + h.len;
-    [self handle:h.type data:payload len:h.len];
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c))
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        int nfd = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < nfd; i++) {
+          int f;
+          memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+          if (self.fdQueue.count >= 8) close(f); else [self.fdQueue addObject:@(f)];
+        }
+      }
+    [self.inbuf appendBytes:buf length:(NSUInteger)r];
+    NSUInteger off = 0;
+    while (!self.dead && self.inbuf.length - off >= sizeof(struct wsd_hdr)) {
+      struct wsd_hdr h;
+      memcpy(&h, (const uint8_t *)self.inbuf.bytes + off, sizeof(h));
+      if (h.len > WSD_MAX_PAYLOAD) { LOG("client %d: oversized message", self.pid); [self close]; return; }
+      if (self.inbuf.length - off < sizeof(h) + h.len) break;
+      uint8_t payload[WSD_MAX_PAYLOAD];
+      memcpy(payload, (const uint8_t *)self.inbuf.bytes + off + sizeof(h), h.len);
+      off += sizeof(h) + h.len;
+      [self handle:h.type data:payload len:h.len];
+    }
+    if (!self.dead && off) [self.inbuf replaceBytesInRange:NSMakeRange(0, off) withBytes:NULL length:0];
   }
-  if (!self.dead) [self.inbuf replaceBytesInRange:NSMakeRange(0, off) withBytes:NULL length:0];
 }
 @end
 
@@ -4653,8 +4827,14 @@ int main(int argc, char **argv) {
     if (lowlat_env && *lowlat_env) g_low_latency = strcmp(lowlat_env, "0") != 0;
     if (lowlat_cli >= 0) g_low_latency = lowlat_cli != 0;
     const char *imm_env = getenv("WSD_IMMEDIATE_PRESENT");
-    if (imm_env && !strcmp(imm_env, "0")) g_immediate_present = NO;
-    if (g_frame_rate_cap > 0) g_immediate_present = NO;
+    if (imm_env && !strcmp(imm_env, "0")) {
+      g_immediate_present = NO;
+      g_immediate_present_env_off = YES;
+    }
+    if (g_frame_rate_cap > 0 &&
+        g_frame_rate_cap < (int)lround((double)primary_screen_metrics().maximumFramesPerSecond)) {
+      g_immediate_present = NO;
+    }
     const char *pres_imm_env = getenv("WSD_PRESENT_IMMEDIATE");
     if (pres_imm_env && *pres_imm_env) g_present_immediate_env = strcmp(pres_imm_env, "0") != 0;
     const char *dsync_env = getenv("WSD_DISPLAY_SYNC");
@@ -4673,7 +4853,8 @@ int main(int argc, char **argv) {
     g_render_fraction = !render_percent && isfinite(preferredFraction) &&
                         preferredFraction > 0.0 && preferredFraction <= 1.0
                         ? preferredFraction : g_render_percent / 100.0;
-    g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
+    const char *probe_env = getenv("WSD_LATENCY_PROBE");
+    g_probe_enabled = probe_env && strcmp(probe_env, "1") == 0;
 
     BOOL want_headless = NO;
     const char *headless_env = getenv("WSD_HEADLESS");
@@ -4702,6 +4883,8 @@ int main(int argc, char **argv) {
         want_framegen = NO;
       if (framegen_env && *framegen_env) want_framegen = strcmp(framegen_env, "0") != 0;
       if (framegen_cli >= 0) want_framegen = framegen_cli != 0;
+      if ((g_low_latency || g_overlay_max_drawables == 2) && !g_frame_gen_force && maxHz <= 61)
+        want_framegen = NO;
       if (g_low_latency && !g_frame_gen_force && framegen_cli != 1) want_framegen = NO;
       if (want_framegen) {
         if (@available(macOS 26.0, *)) {
@@ -4832,8 +5015,8 @@ int main(int argc, char **argv) {
     dispatch_resume(stall_timer);
 
     dispatch_source_t clip_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(clip_timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-                              250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(clip_timer, dispatch_time(DISPATCH_TIME_NOW, 2000 * NSEC_PER_MSEC),
+                              2000 * NSEC_PER_MSEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(clip_timer, ^{
       sync_clipboard_if_changed(NO);
     });

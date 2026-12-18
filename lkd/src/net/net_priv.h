@@ -53,6 +53,7 @@ struct net_sock {
     _Atomic int connecting;         /* nonblocking connect in progress */
     _Atomic int ever_connected;     /* set once connected (socketpair/accept/connect) */
     _Atomic int passcred;           /* SO_PASSCRED: recvmsg adds SCM_CREDENTIALS of the peer (real peer state) */
+    _Atomic uint64_t peer_family_cached; /* 0 = uncached, else ((uint64_t)(uint32_t)pid << 2) | (1 + family) */
     _Atomic int pending_err;        /* SO_ERROR consumed by poll, handed to the next SO_ERROR/connect */
     _Atomic int recverr;            /* IP_RECVERR (1), IPV6_RECVERR (2): errors are also queued (wine-4) */
     _Atomic int errq_errno;         /* the error queue: one entry (Linux queues several), 0 = empty */

@@ -216,6 +216,23 @@ LKD_WEAK int lkd_proc_list(lkd_proc_info *out, int max)
     return n;
 }
 
+LKD_WEAK int lkd_proc_find_by_host_pid(int32_t host_pid, lkd_proc_info *out)
+{
+    if (host_pid <= 0) return -LX_ESRCH;
+    int r = -LX_ESRCH;
+    pthread_mutex_lock(&reg_lock);
+    for (int i = 0; i < reg_n; i++) {
+        lkd_task *t = reg_tab[i];
+        if (t->tid == t->proc->pid && t->proc->host_pid == host_pid) {
+            if (out) fill_proc(t, out);
+            r = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&reg_lock);
+    return r;
+}
+
 LKD_WEAK int lkd_tid_list(int32_t tgid, int32_t *tids, int max)
 {
     int n = 0;

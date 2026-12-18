@@ -69,39 +69,35 @@ int net_peer_cred(lkd_fdobj *o, struct lx_ucred *u)
     uint32_t guid = c && c->uid ? c->uid : 1000, ggid = c && c->gid ? c->gid : 1000;
     u->uid = xc.cr_uid == getuid() ? guid : (xc.cr_uid == 0 ? 0 : 65534);
     u->gid = xc.cr_ngroups > 0 && (gid_t)xc.cr_groups[0] == getgid() ? ggid : 65534;
-    int known = 0;
     if (hp > 0) {
-        static lkd_proc_info list[256];
-        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-        pthread_mutex_lock(&mu);
-        int n = lkd_proc_list(list, 256);
-        for (int i = 0; i < n; i++) {
-            if (list[i].host_pid == hp && list[i].state != 'Z') {
-                u->pid = list[i].pid;
-                u->uid = list[i].euid;
-                u->gid = list[i].egid;
-                known = 1;
-                break;
-            }
+        lkd_proc_info pi;
+        if (lkd_proc_find_by_host_pid(hp, &pi) == 0) {
+            u->pid = pi.pid;
+            u->uid = pi.euid;
+            u->gid = pi.egid;
+            return 1;
         }
-        pthread_mutex_unlock(&mu);
     }
-    return known;
+    return 0;
 }
 
 int net_peer_is_family(lkd_fdobj *o)
 {
+    struct net_sock *sk = net_sk(o);
+    pid_t me = getpid();
+    if (sk) {
+        uint64_t cached = atomic_load_explicit(&sk->peer_family_cached, memory_order_relaxed);
+        if (cached && (pid_t)(uint32_t)(cached >> 2) == me)
+            return (cached & 3u) == 2u;
+    }
     pid_t hp = 0;
     socklen_t pl = sizeof hp;
-    if (getsockopt(o->host_fd, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) < 0 || hp <= 0 || hp == getpid()) return 0;
-    static lkd_proc_info list[256];
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    int found = 0;
-    pthread_mutex_lock(&mu);
-    int n = lkd_proc_list(list, 256);
-    for (int i = 0; i < n && !found; i++)
-        if (list[i].host_pid == hp && list[i].state != 'Z') found = 1;
-    pthread_mutex_unlock(&mu);
+    if (getsockopt(o->host_fd, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) < 0 || hp <= 0) return 0;
+    int found = (hp != me) && (lkd_proc_find_by_host_pid(hp, NULL) == 0);
+    if (sk) {
+        uint64_t val = ((uint64_t)(uint32_t)me << 2) | (found ? 2u : 1u);
+        atomic_store_explicit(&sk->peer_family_cached, val, memory_order_relaxed);
+    }
     return found;
 }
 
