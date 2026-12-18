@@ -12,6 +12,7 @@
 
 #include "lkd_internal.h"
 #include "ptrace.h"
+#include "seccomp.h"
 
 #define LKD_TASK_MAGIC 0x4c4b4454u /* 'LKDT' */
 #define LKD_COMM_LEN 16
@@ -132,6 +133,13 @@ struct lkd_task {
     int sud_on;
     uint64_t sud_offset, sud_len, sud_selector;
 
+    /* Seccomp-BPF filter chain (kernel/seccomp.c). Inherited by clone/fork, kept across execve. */
+    struct {
+        _Atomic int mode;
+        _Atomic uint32_t filter_count;
+        _Atomic(struct lkd_seccomp_filter *) filter;
+    } seccomp;
+
     /* Blocking support (core, src/core/block.c). */
     int wake_rd, wake_wr;          /* wake pipe; created by lkd_task_alloc, nonblocking, CLOEXEC */
 
@@ -145,6 +153,9 @@ struct lkd_task {
 
     struct lkd_ptrace_task ptrace; /* ptrace link, see ptrace.h */
     int exit_code;                 /* argument of sys_exit for this thread */
+
+    /* Embedded private futex sleeper + entry (sig-owned; avoids global alloc_lock on n==1 waits). */
+    _Alignas(64) uint8_t fx_priv_storage[192];
 };
 
 /* ---- Registry snapshots (readable for any process of the family) ------------------------------- */
@@ -220,6 +231,7 @@ void lkd_task_put(lkd_task *t);
 lkd_task *lkd_task_lookup(int32_t tid);
 /* Any process of the family. Returns 0 and fills *out, or -LX_ESRCH. */
 int lkd_proc_lookup(int32_t pid, lkd_proc_info *out);
+int lkd_proc_find_by_host_pid(int32_t host_pid, lkd_proc_info *out);
 int lkd_tid_lookup(int32_t tid, lkd_tid_info *out);
 /* All processes (live and zombie), ascending pid; fills up to max entries, returns the count. */
 int lkd_proc_list(lkd_proc_info *out, int max);
@@ -261,6 +273,7 @@ uint32_t lkd_pid_peek(void);
  * SIGCHLD to the parent through the sig module. sig calls it for fatal signals. Both run on the
  * exiting thread. */
 int64_t lkd_task_do_exit(lkd_task *t, int exit_code);
+int64_t lkd_task_do_exit_status(lkd_task *t, int wait_status);
 int64_t lkd_task_do_exit_group(lkd_task *t, int wait_status);
 
 /* One wait notification, produced by the task module for zombies and by the ptrace module for stops. */

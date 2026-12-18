@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "obelisk_input_protocol.h"
@@ -220,13 +221,14 @@ static void gamepad_removed(SDL_JoystickID which) {
   broadcast(SI_EV_REMOVED, &msg, sizeof(msg));
 }
 
-/* Sends the gamepad's state when it differs from what the clients have. */
-static void send_state(struct gamepad *g) {
+/* Sends the gamepad's state when it differs from what the clients have. Returns 1 if sent, 0 otherwise. */
+static int send_state(struct gamepad *g) {
   struct si_ev_state state = shown_state(g);
   g->axes_moved = 0;
-  if (!memcmp(&state, &g->sent, sizeof(state))) return;
+  if (!memcmp(&state, &g->sent, sizeof(state))) return 0;
   g->sent = state;
   broadcast(SI_EV_STATE, &g->sent, sizeof(g->sent));
+  return 1;
 }
 
 /* Whether what runs every `ms` at most is due: `last` keeps when it last ran. */
@@ -287,9 +289,11 @@ static void gamepad_event(const SDL_Event *ev) {
   }
 }
 
-static void send_axis_moves(void) {
+static int send_axis_moves(void) {
+  int sent = 0;
   for (int i = 0; i < MAX_GAMEPADS; i++)
-    if (gamepads[i].pad && gamepads[i].axes_moved) send_state(&gamepads[i]);
+    if (gamepads[i].pad && gamepads[i].axes_moved) sent += send_state(&gamepads[i]);
+  return sent;
 }
 
 static void handle_message(struct client *c, const struct si_hdr *hdr, const uint8_t *payload) {
@@ -403,6 +407,16 @@ int main(int argc, char **argv) {
       SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()), access_name(monitoring),
       game_controller ? "GameController.framework helps" : "SDL's drivers only");
 
+  int idle_ms = 16;
+  const char *idle_env = getenv("OBELISK_INPUT_IDLE_MS");
+  if (idle_env && *idle_env) {
+    int v = atoi(idle_env);
+    if (v < 1) v = 1;
+    if (v > 100) v = 100;
+    idle_ms = v;
+  }
+  uint64_t last_activity_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
   while (!quit_signal && getppid() == parent) {
     struct pollfd fds[1 + MAX_CLIENTS];
     struct client *owner[1 + MAX_CLIENTS];
@@ -414,24 +428,47 @@ int main(int argc, char **argv) {
       fds[n].events = POLLIN | (clients[i].out_len ? POLLOUT : 0);
       owner[n++] = &clients[i];
     }
-    if (poll(fds, n, gamepad_count() ? 1 : 50) > 0) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t idle_ns = now >= last_activity_ns ? (now - last_activity_ns) : 0;
+    int poll_ms;
+    if (gamepad_count() == 0 || n <= 1) {
+      poll_ms = 50;
+    } else if (idle_ms <= 1 || idle_ns < 250000000ULL) {
+      poll_ms = 1;
+    } else if (idle_ns < 1000000000ULL) {
+      poll_ms = idle_ms < 4 ? idle_ms : 4;
+    } else {
+      poll_ms = idle_ms;
+    }
+    int active = 0;
+    if (poll(fds, n, poll_ms) > 0) {
       for (nfds_t i = 1; i < n; i++) {
         if (owner[i]->fd < 0) continue;
         if (fds[i].revents & POLLOUT) client_flush(owner[i]);
-        if (owner[i]->fd >= 0 && fds[i].revents & (POLLIN | POLLHUP | POLLERR)) client_read(owner[i]);
+        if (owner[i]->fd >= 0 && fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+          client_read(owner[i]);
+          active = 1;
+        }
       }
-      if (fds[0].revents & POLLIN) accept_one(ls);
+      if (fds[0].revents & POLLIN) { accept_one(ls); active = 1; }
     }
 
     /* GameController.framework reports on the main run loop. */
-    if (game_controller) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    if (game_controller) {
+      for (int nsrc = 0;
+           nsrc < 64 && CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) == kCFRunLoopRunHandledSource;
+           nsrc++)
+        ;
+    }
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+      active = 1;
       if (ev.type == SDL_EVENT_GAMEPAD_ADDED) gamepad_added(ev.gdevice.which);
       else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) gamepad_removed(ev.gdevice.which);
       else gamepad_event(&ev);
     }
-    send_axis_moves();
+    if (send_axis_moves() > 0) active = 1;
+    if (active) last_activity_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     follow_overlay();
   }
 

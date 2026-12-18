@@ -90,8 +90,15 @@ LKD_WEAK lkd_task *lkd_task_alloc(lkd_task *parent, uint64_t clone_flags)
     if (parent) {
         atomic_store(&t->sigmask, atomic_load(&parent->sigmask));
         memcpy(t->comm, parent->comm, sizeof t->comm);
+        if (t->proc != parent->proc) {
+            pthread_mutex_lock(&parent->proc->lock);
+            lkd_seccomp_copy(t, parent);
+            pthread_mutex_unlock(&parent->proc->lock);
+        }
     }
     pthread_mutex_lock(&t->proc->lock);
+    if (parent && t->proc == parent->proc)
+        lkd_seccomp_copy(t, parent);
     t->next_in_proc = t->proc->threads;
     t->proc->threads = t;
     t->proc->nthreads++;
@@ -139,6 +146,7 @@ LKD_WEAK void lkd_task_put(lkd_task *t)
         pthread_mutex_destroy(&pr->lock);
         free(pr);
     }
+    lkd_seccomp_release(t);
     if (t->wake_rd >= 0) close(t->wake_rd);
     if (t->wake_wr >= 0) close(t->wake_wr);
     t->magic = 0;
@@ -208,6 +216,23 @@ LKD_WEAK int lkd_proc_list(lkd_proc_info *out, int max)
     return n;
 }
 
+LKD_WEAK int lkd_proc_find_by_host_pid(int32_t host_pid, lkd_proc_info *out)
+{
+    if (host_pid <= 0) return -LX_ESRCH;
+    int r = -LX_ESRCH;
+    pthread_mutex_lock(&reg_lock);
+    for (int i = 0; i < reg_n; i++) {
+        lkd_task *t = reg_tab[i];
+        if (t->tid == t->proc->pid && t->proc->host_pid == host_pid) {
+            if (out) fill_proc(t, out);
+            r = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&reg_lock);
+    return r;
+}
+
 LKD_WEAK int lkd_tid_list(int32_t tgid, int32_t *tids, int max)
 {
     int n = 0;
@@ -223,11 +248,16 @@ LKD_WEAK void lkd_proc_refresh_ids(struct lkd_proc *p) { (void)p; }
 LKD_WEAK void lkd_proc_set_layout(lkd_task *t, const struct lkd_proc_layout *l) { (void)t; (void)l; }
 LKD_WEAK void lkd_task_wake_waiters(int32_t pid) { (void)pid; }
 
-LKD_WEAK int64_t lkd_task_do_exit(lkd_task *t, int exit_code)
+LKD_WEAK int64_t lkd_task_do_exit_status(lkd_task *t, int wait_status)
 {
-    t->exit_code = exit_code;
+    t->exit_code = wait_status;
     atomic_fetch_or(&t->flags, LKD_TF_EXITING);
     return LKD_RET_EXIT_THREAD;
+}
+
+LKD_WEAK int64_t lkd_task_do_exit(lkd_task *t, int exit_code)
+{
+    return lkd_task_do_exit_status(t, (exit_code & 0xff) << 8);
 }
 
 LKD_WEAK int64_t lkd_task_do_exit_group(lkd_task *t, int wait_status)

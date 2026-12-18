@@ -28,6 +28,7 @@ struct fs_mount {
     size_t glen;
     int kind;
     char *host;                  /* FS_MNT_HOST: canonical host directory (realpath) */
+    int host_fd;                 /* FS_MNT_HOST: O_RDONLY|O_DIRECTORY fd of mount root, else -1 */
     int ro;
     const lkd_vmount_ops *ops;   /* FS_MNT_VIRT */
     void *priv;

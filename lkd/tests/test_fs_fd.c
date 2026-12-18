@@ -5,6 +5,7 @@
 #include <sys/file.h>
 #include <sys/wait.h>
 
+#include <pthread.h>
 #include "test_fs_util.h"
 
 static char ROOT[PATH_MAX];
@@ -254,6 +255,51 @@ LT_TEST(status_flags)
     SC(T, close, p);
 }
 
+struct fd_stress_arg {
+    lkd_task *leader;
+    int shared_fd;
+    _Atomic int bad;
+};
+
+static void *fd_stress_writer(void *arg)
+{
+    struct fd_stress_arg *a = arg;
+    lkd_task *wt = fake_make_thread(a->leader);
+    for (int i = 0; i < 300; i++) {
+        int64_t d = SC(wt, dup, a->shared_fd);
+        if (d < 0) { atomic_store(&a->bad, 1); break; }
+        if (SC(wt, close, d) != 0) { atomic_store(&a->bad, 1); break; }
+    }
+    lkd_task_put(wt);
+    return NULL;
+}
+
+static void *fd_stress_reader(void *arg)
+{
+    struct fd_stress_arg *a = arg;
+    lkd_task *rt = fake_make_thread(a->leader);
+    for (int i = 0; i < 600; i++) {
+        if (SC(rt, fcntl, a->shared_fd, LX_F_GETFD) < 0) { atomic_store(&a->bad, 1); break; }
+    }
+    lkd_task_put(rt);
+    return NULL;
+}
+
+LT_TEST(fdtable_rwaiter_contention)
+{
+    int64_t fd = gopen(T, "/f1", LX_O_RDONLY);
+    LT_CHECK(fd >= 0);
+    struct fd_stress_arg arg = { .leader = T, .shared_fd = (int)fd };
+    atomic_init(&arg.bad, 0);
+    pthread_t w[2], r[4];
+    for (int i = 0; i < 2; i++) pthread_create(&w[i], NULL, fd_stress_writer, &arg);
+    for (int i = 0; i < 4; i++) pthread_create(&r[i], NULL, fd_stress_reader, &arg);
+    for (int i = 0; i < 2; i++) pthread_join(w[i], NULL);
+    for (int i = 0; i < 4; i++) pthread_join(r[i], NULL);
+    LT_EQ(atomic_load(&arg.bad), 0);
+    SC(T, close, fd);
+}
+
 int main(void)
 {
     make_tmpdir(ROOT, sizeof ROOT, "fd");
@@ -271,6 +317,7 @@ int main(void)
     LT_RUN(fork_shares_offset);
     LT_RUN(record_locks);
     LT_RUN(status_flags);
+    LT_RUN(fdtable_rwaiter_contention);
     rm_rf(ROOT);
     return lt_finish();
 }

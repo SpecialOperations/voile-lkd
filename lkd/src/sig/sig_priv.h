@@ -89,6 +89,8 @@ struct fx_sleeper;
 struct fx_sleeper *sig_shared_sleeper_get(lkd_task *t);   /* NULL: no family file or no free sleeper */
 uint32_t sig_shared_sleeper_index(struct fx_sleeper *s); /* 1-based */
 void sig_shared_sleeper_wake(uint32_t index);
+int sig_shared_sleeper_mark(uint32_t index);
+void sig_shared_sleeper_kick(uint32_t index);
 int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline);
 void sig_shared_sleeper_put(struct fx_sleeper *s);
 /* Forget a wake, keep the ring count: the owner sleeps again on s. The caller knows the wake was stray. */

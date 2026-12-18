@@ -450,6 +450,34 @@ LT_TEST(deep_paths)
     LT_EQ(gstat("/d1/d2/al/mnt/data.txt", &st), 0);
 }
 
+LT_TEST(dir_prefix_cache_and_invalidation)
+{
+    struct lx_stat st;
+    /* Warm prefix cache on deep host path, then test repeated hit & modification invalidation. */
+    LT_EQ(gstat("/d1/d2/d3/d4/d5/file", &st), 0);
+    LT_EQ(st.st_size, 5);
+    LT_EQ(gstat("/d1/d2/d3/d4/d5/file", &st), 0);
+    LT_ERRNO(gstat("/d1/d2/d3/d4/d5/file/", &st), LX_ENOTDIR);
+    LT_EQ(glstat("/d1/d2/d3/d4/d5/fl", &st), 0);
+    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFLNK);
+
+    /* Create temp subdir, warm cache through it, remove it, replace with symlink: must invalidate! */
+    put_dir(ROOT, "cdir");
+    put_dir(ROOT, "cdir/sub");
+    put_file(ROOT, "cdir/sub/item", "hello");
+    LT_EQ(gstat("/cdir/sub/item", &st), 0);
+    LT_EQ(st.st_size, 5);
+    LT_EQ(SC(T, unlinkat, AT_CWD, P("/cdir/sub/item"), 0), 0);
+    LT_EQ(SC(T, unlinkat, AT_CWD, P("/cdir/sub"), LX_AT_REMOVEDIR), 0);
+    LT_ERRNO(gstat("/cdir/sub/item", &st), LX_ENOENT);
+    LT_EQ(SC(T, symlinkat, P("/d1/d2/d3/d4/d5"), AT_CWD, P("/cdir/sub")), 0);
+    /* Now /cdir/sub is a symlink; RESOLVE_NO_SYMLINKS must reject /cdir/sub/file! */
+    struct { uint64_t flags, mode, resolve; uint64_t extra; } how = { LX_O_RDONLY, 0, 0x04, 0 };
+    LT_ERRNO(SC(T, openat2, AT_CWD, P("/cdir/sub/file"), P(&how), 24), LX_ELOOP);
+    LT_EQ(gstat("/cdir/sub/file", &st), 0);
+    LT_EQ(SC(T, unlinkat, AT_CWD, P("/cdir/sub"), 0), 0);
+}
+
 int main(void)
 {
     make_tmpdir(ROOT, sizeof ROOT, "root");
@@ -470,6 +498,7 @@ int main(void)
     LT_RUN(openat2_resolve);
     LT_RUN(case_insensitivity_gap);
     LT_RUN(deep_paths);
+    LT_RUN(dir_prefix_cache_and_invalidation);
     rm_rf(ROOT);
     rm_rf(BIND);
     return lt_finish();

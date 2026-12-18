@@ -108,6 +108,9 @@ int fexdarwin_lkd_code_write_fault(uint64_t gva) {
 int fexdarwin_lkd_code_watched(uint64_t gva) {
   return lkd_mm_code_watched(gva);
 }
+void fexdarwin_lkd_note_validated(uint64_t gva) {
+  lkd_mm_note_validated(gva);
+}
 // Guarded host pages (lkd_mm_watch.h): PROT_NONE on the host, decided per 4 KiB of the guest's protection.
 int fexdarwin_lkd_guard_fault(uint64_t gva, int write, uint64_t* page) {
   return lkd_mm_guard_fault(gva, write, page);

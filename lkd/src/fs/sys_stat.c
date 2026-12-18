@@ -30,11 +30,10 @@ static int stat_magic(lkd_task *t, struct fs_res *r, struct lx_stat *out, lkd_fd
 static int stat_fd(lkd_task *t, int fd, struct lx_stat *out)
 {
     if (fd == LX_AT_FDCWD) {
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, LX_AT_FDCWD, ".", FS_R_FOLLOW, r);
         if (rc == 0) rc = fs_res_stat(t, r, out);
-        free(r);
         return rc;
     }
     lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
@@ -51,11 +50,10 @@ int lkd_vfs_stat(lkd_task *t, int dirfd, const char *gpath, int flags, struct lx
         if (!(flags & LX_AT_EMPTY_PATH)) return -LX_ENOENT;
         return stat_fd(t, dirfd, out);
     }
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, dirfd, gpath, (flags & LX_AT_SYMLINK_NOFOLLOW) ? 0 : FS_R_FOLLOW, r);
     if (rc == 0) rc = r->magic ? stat_magic(t, r, out, NULL) : fs_res_stat(t, r, out);
-    free(r);
     return rc;
 }
 
@@ -133,15 +131,14 @@ LKD_SYSCALL(statx)
         }
     }
     {
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         rc = fs_resolve(t, dirfd, path, (flags & LX_AT_SYMLINK_NOFOLLOW) ? 0 : FS_R_FOLLOW, r);
         if (rc == 0) {
             if (r->magic) rc = stat_magic(t, r, &ls, NULL);
             else if (!r->synthetic && r->mnt->kind == FS_MNT_HOST) { hs = r->st; have_host = 1; mnt_id = r->mnt->id; }
             else { rc = fs_res_stat(t, r, &ls); mnt_id = r->mnt ? r->mnt->id : 0; }
         }
-        free(r);
         if (rc < 0) return rc;
     }
 fill:
@@ -179,15 +176,14 @@ LKD_SYSCALL(statfs)
     char path[LX_PATH_MAX];
     int n = fs_get_path(LKD_ARGP(0), path);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     struct lx_statfs s;
     int rc = fs_resolve(t, LX_AT_FDCWD, path, FS_R_FOLLOW | FS_R_NOMAGIC, r);
     if (rc == 0) {
         if (!r->synthetic && r->mnt->kind == FS_MNT_HOST) rc = host_statfs(r->host, r->mnt, &s);
         else virt_statfs(r->mnt, &s);
     }
-    free(r);
     if (rc < 0) return rc;
     return lkd_user_write(LKD_ARGP(1), &s, sizeof s) < 0 ? -LX_EFAULT : 0;
 }
@@ -257,15 +253,15 @@ static int64_t do_access(lkd_task *t, int dirfd, uint64_t path_gva, int amode, i
     char path[LX_PATH_MAX];
     int n = fs_get_path(path_gva, path);
     if (n < 0) return n;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc;
     if (n == 0) {
-        if (!(flags & LX_AT_EMPTY_PATH)) { free(r); return -LX_ENOENT; }
+        if (!(flags & LX_AT_EMPTY_PATH)) return -LX_ENOENT;
         if (dirfd == LX_AT_FDCWD) rc = fs_resolve(t, LX_AT_FDCWD, ".", FS_R_FOLLOW, r);
         else {
             lkd_fdobj *o = lkd_fd_get(t, dirfd, NULL);
-            if (!o) { free(r); return -LX_EBADF; }
+            if (!o) return -LX_EBADF;
             struct fs_file *f = (o->ops == &fs_file_ops || o->ops == &fs_dir_ops || o->ops == &fs_path_ops) ? o->priv : NULL;
             if (f && f->host_path && f->mnt) {
                 memset(r, 0, sizeof *r);
@@ -292,7 +288,6 @@ static int64_t do_access(lkd_task *t, int dirfd, uint64_t path_gva, int amode, i
             }
         }
     }
-    free(r);
     return rc;
 }
 
@@ -357,12 +352,11 @@ LKD_SYSCALL(chdir)
     int n = fs_get_path(LKD_ARGP(0), path);
     if (n < 0) return n;
     if (n == 0) return -LX_ENOENT;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, LX_AT_FDCWD, path, FS_R_FOLLOW | FS_R_NOMAGIC, r);
     if (rc == 0) rc = dir_search_ok(t, r);
     if (rc == 0) fs_set_cwd(t, r->gpath);
-    free(r);
     return rc;
 }
 
@@ -385,13 +379,12 @@ LKD_SYSCALL(chroot)
     int n = fs_get_path(LKD_ARGP(0), path);
     if (n < 0) return n;
     if (n == 0) return -LX_ENOENT;
-    struct fs_res *r = malloc(sizeof *r);
-    if (!r) return -LX_ENOMEM;
+    struct fs_res r_buf;
+    struct fs_res *r = &r_buf;
     int rc = fs_resolve(t, LX_AT_FDCWD, path, FS_R_FOLLOW | FS_R_NOMAGIC, r);
     if (rc == 0) rc = dir_search_ok(t, r);
     if (rc == 0 && t->proc && t->proc->cred.euid != 0) rc = -LX_EPERM;
     if (rc == 0) fs_set_root(t, r->gpath);
-    free(r);
     return rc;
 }
 

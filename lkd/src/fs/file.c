@@ -386,11 +386,10 @@ static int dir_fstat(lkd_task *t, lkd_fdobj *o, struct lx_stat *out)
 {
     struct fs_file *f = o->priv;
     if (o->host_fd < 0 && f && (f->synthetic || (f->mnt && f->mnt->kind == FS_MNT_VIRT))) {
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, LX_AT_FDCWD, o->gpath ? o->gpath : "/", FS_R_FOLLOW | FS_R_GLOBAL, r);
         if (rc == 0) rc = fs_res_stat(t, r, out);
-        free(r);
         return rc;
     }
     return file_fstat(t, o, out);
@@ -459,11 +458,10 @@ static int path_fstat(lkd_task *t, lkd_fdobj *o, struct lx_stat *out)
     struct fs_file *f = o->priv;
     if (f && !f->host_path) {
         /* virtual object: stat it again through its guest path, without following a final link */
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, LX_AT_FDCWD, o->gpath ? o->gpath : "/", FS_R_NOMAGIC | FS_R_GLOBAL, r);
         if (rc == 0) rc = fs_res_stat(t, r, out);
-        free(r);
         return rc;
     }
     return file_fstat(t, o, out);
@@ -544,17 +542,23 @@ static int64_t stream_ioctl(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t ar
     return -LX_ENOTTY;
 }
 
+static uint32_t stream_poll_hrev(lkd_fdobj *o, uint32_t want, short hrev)
+{
+    (void)o;
+    uint32_t ev = 0;
+    if (hrev & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
+    if (hrev & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
+    if (hrev & POLLHUP) ev |= LX_POLLHUP;
+    if (hrev & POLLERR) ev |= LX_POLLERR;
+    if (hrev & POLLNVAL) ev |= LX_POLLNVAL;
+    return ev & (want | LX_POLLHUP | LX_POLLERR | LX_POLLNVAL);
+}
+
 static uint32_t stream_poll(lkd_fdobj *o, uint32_t want)
 {
     struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT };
     if (poll(&p, 1, 0) < 0) return 0;
-    uint32_t ev = 0;
-    if (p.revents & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
-    if (p.revents & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
-    if (p.revents & POLLHUP) ev |= LX_POLLHUP;
-    if (p.revents & POLLERR) ev |= LX_POLLERR;
-    if (p.revents & POLLNVAL) ev |= LX_POLLNVAL;
-    return ev & (want | LX_POLLHUP | LX_POLLERR | LX_POLLNVAL);
+    return stream_poll_hrev(o, want, p.revents);
 }
 
 static int stream_describe(lkd_fdobj *o, char *buf, size_t cap)
@@ -576,7 +580,7 @@ static int stream_fsync(lkd_task *t, lkd_fdobj *o, int datasync)
 
 const lkd_fd_ops fs_stream_ops = {
     .name = "stream", .read = stream_read, .write = stream_write, .ioctl = stream_ioctl, .poll = stream_poll,
-    .fstat = file_fstat, .fsync = stream_fsync, .describe = stream_describe, .release = file_release,
+    .poll_hrev = stream_poll_hrev, .fstat = file_fstat, .fsync = stream_fsync, .describe = stream_describe, .release = file_release,
 };
 
 /* ---- Construction ------------------------------------------------------------------------------ */
@@ -808,8 +812,8 @@ int lkd_fdobj_reopen(lkd_task *t, lkd_fdobj *o, uint32_t fl, lkd_fdobj **out)
     struct stat cur;
     int have_cur = fs_obj_hoststat(o, &cur) == 0;
     if (o->gpath) {
-        struct fs_res *r = malloc(sizeof *r);
-        if (!r) return -LX_ENOMEM;
+        struct fs_res r_buf;
+        struct fs_res *r = &r_buf;
         int rc = fs_resolve(t, LX_AT_FDCWD, o->gpath, (o->ops == &fs_path_ops && (atomic_load(&o->status_flags) & LX_O_NOFOLLOW)) ? FS_R_NOMAGIC | FS_R_GLOBAL : FS_R_FOLLOW | FS_R_NOMAGIC | FS_R_GLOBAL, r);
         if (rc == 0 && r->exists && !r->synthetic && r->mnt->kind == FS_MNT_HOST && have_cur &&
             r->st.st_dev == cur.st_dev && r->st.st_ino == cur.st_ino) {
@@ -817,16 +821,13 @@ int lkd_fdobj_reopen(lkd_task *t, lkd_fdobj *o, uint32_t fl, lkd_fdobj **out)
             else rc = fs_open_host(t, r, fl & ~(uint32_t)(LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC), 0, 0, out);
             if (rc == 0 && (fl & LX_O_TRUNC) && (fl & LX_O_ACCMODE) != LX_O_RDONLY && (*out)->host_fd >= 0)
                 ftruncate((*out)->host_fd, 0);
-            free(r);
             return rc;
         }
         if (rc == 0 && r->exists && (r->synthetic || r->mnt->kind == FS_MNT_VIRT) && !have_cur) {
             rc = (r->synthetic || LX_S_ISDIR(fs_res_mode(r))) ? fs_open_vdir(t, r, fl, out)
                                                                : r->mnt->ops->open(t, r->mnt->priv, r->rel, fl, 0, out);
-            free(r);
             return rc;
         }
-        free(r);
     }
     /* Deleted or renamed away: dup with a private offset. The access mode cannot exceed the original
      * host description's (documented gap; Linux would check the inode permission instead). */

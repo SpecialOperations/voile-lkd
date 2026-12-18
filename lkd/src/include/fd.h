@@ -43,6 +43,7 @@ typedef struct lkd_fd_ops {
     int64_t (*ioctl)(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg);     /* NULL: -ENOTTY */
     int64_t (*fcntl)(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg);     /* object-specific commands (seals, locks, pipe size); NULL: -EINVAL */
     uint32_t (*poll)(lkd_fdobj *o, uint32_t want);       /* LX_POLL* events true now, never blocks; NULL: IN|OUT always */
+    uint32_t (*poll_hrev)(lkd_fdobj *o, uint32_t want, short hrev); /* fast path when host revents are already known */
     int (*fstat)(lkd_task *t, lkd_fdobj *o, struct lx_stat *out);                /* NULL: -EBADF */
     int64_t (*getdents)(lkd_task *t, lkd_fdobj *o, uint64_t gva, uint64_t count, int legacy); /* NULL: -ENOTDIR */
     int (*ftruncate)(lkd_task *t, lkd_fdobj *o, int64_t length);                 /* NULL: -EINVAL */
@@ -60,6 +61,7 @@ typedef struct lkd_fd_ops {
 
 struct lkd_fdobj {
     _Atomic int refs;
+    _Atomic uint32_t epoll_watches;
     lkd_fd_kind kind;
     const lkd_fd_ops *ops;
     int host_fd;                      /* host descriptor carrying the data and the readiness, or -1 */

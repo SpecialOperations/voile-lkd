@@ -253,6 +253,31 @@ LT_TEST(syscall_path_and_deleted)
     down();
 }
 
+LT_TEST(private_file_madv_dontneed_remaps_clean)
+{
+    up();
+    lkd_fdobj *o = open_obj(O_RDONLY, LX_O_RDONLY);
+    LT_CHECK(o != NULL);
+    int64_t a = lkd_mm_map(T->mm, 0, FSIZE, RW, LX_MAP_PRIVATE, o, 0, NULL);
+    LT_CHECK(a > 0);
+    uint8_t *p = lkd_g2h((uint64_t)a);
+    /* Dirty interior pages across whole 16 KiB host pages. */
+    memset(p, 0xaa, 0x10000);
+    LT_EQ(p[0], 0xaa);
+    LT_EQ(p[0x4005], 0xaa);
+    lkd_sysreq rq = { LKD_NR_madvise, { (uint64_t)a, 0x10000, LX_MADV_DONTNEED } };
+    LT_EQ(lkd_dispatch(T, &rq), 0);
+    /* Original file contents restored cleanly, and writes stay private. */
+    for (size_t i = 0; i < 0x10000; i += 4093) LT_EQ(p[i], pat(i));
+    p[0x4005] = 0x55;
+    uint8_t fbyte = 0;
+    LT_EQ(pread(hostfd, &fbyte, 1, 0x4005), 1);
+    LT_EQ(fbyte, pat(0x4005));
+    LT_EQ(lkd_mm_unmap(T->mm, (uint64_t)a, FSIZE), 0);
+    lkd_fdobj_put(o);
+    down();
+}
+
 int main(void)
 {
     LT_RUN(private_direct_and_identity);
@@ -261,6 +286,7 @@ int main(void)
     LT_RUN(shared_file_mapping);
     LT_RUN(access_mode_rules);
     LT_RUN(syscall_path_and_deleted);
+    LT_RUN(private_file_madv_dontneed_remaps_clean);
     unlink(path);
     return lt_finish();
 }

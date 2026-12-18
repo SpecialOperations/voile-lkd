@@ -2,6 +2,7 @@
  * /proc/<pid>/maps format. Linux references: brk(2), mremap(2), madvise(2), mincore(2), msync(2),
  * mlock(2), pkeys(7), proc_pid_maps(5); sources mm/mmap.c, mm/mremap.c, mm/madvise.c, mm/mincore.c,
  * mm/msync.c, mm/mlock.c and fs/proc/task_mmu.c show_map_vma of v6.12. */
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include "ltest.h"
@@ -159,6 +160,11 @@ LT_TEST(madvise_semantics)
     LT_ERRNO(MADV(s, 0x1000, LX_MADV_FREE), LX_EINVAL);
     LT_EQ(MADV(a, 0x1000, LX_MADV_WIPEONFORK), 0);
     LT_EQ(MADV(a, 0x1000, LX_MADV_DONTFORK), 0);
+    memset(H(hp), 0x3a, 0x4000);
+    LT_EQ(MADV(hp, 0x4000, LX_MADV_COLD), 0);
+    LT_EQ(MADV(hp, 0x4000, LX_MADV_PAGEOUT), 0);
+    LT_EQ(H(hp)[0], 0x3a);
+    LT_EQ(H(hp)[0x3fff], 0x3a);
     LT_EQ(MADV(a, 0x8000, LX_MADV_FREE), 0);
     /* MADV_REMOVE on shared anonymous memory punches a hole: zeros */
     H(s)[5] = 1;
@@ -177,6 +183,8 @@ LT_TEST(madvise_semantics)
     /* DONTNEED on a locked mapping: EINVAL (madvise_dontneed_free_valid_vma) */
     LT_EQ(sc(LKD_NR_mlock, r, 0x1000, 0, 0, 0, 0), 0);
     LT_ERRNO(MADV(r, 0x1000, LX_MADV_DONTNEED), LX_EINVAL);
+    LT_ERRNO(MADV(r, 0x1000, LX_MADV_COLD), LX_EINVAL);
+    LT_ERRNO(MADV(r, 0x1000, LX_MADV_PAGEOUT), LX_EINVAL);
     LT_EQ(MADV(r, 0x1000, LX_MADV_DONTNEED_LOCKED), 0);
     down();
 }
@@ -479,6 +487,78 @@ LT_TEST(futex_keys)
     down();
 }
 
+struct mrw_stress_ctx {
+    mm_rwlock rw;
+    _Atomic uint64_t val;
+    _Atomic int active_writers;
+    _Atomic int active_readers;
+    _Atomic int bad;
+};
+
+static void *mrw_writer_fn(void *arg)
+{
+    struct mrw_stress_ctx *c = arg;
+    for (int i = 0; i < 400; i++) {
+        mrw_wrlock(&c->rw);
+        if (atomic_fetch_add(&c->active_writers, 1) != 0) atomic_store(&c->bad, 1);
+        if (atomic_load(&c->active_readers) != 0) atomic_store(&c->bad, 1);
+        atomic_fetch_add(&c->val, 1);
+        atomic_fetch_sub(&c->active_writers, 1);
+        mrw_wrunlock(&c->rw);
+    }
+    return NULL;
+}
+
+static void *mrw_reader_fn(void *arg)
+{
+    struct mrw_stress_ctx *c = arg;
+    for (int i = 0; i < 1200; i++) {
+        if ((i & 7) == 0 && mrw_tryrdlock(&c->rw) == 0) {
+            atomic_fetch_add(&c->active_readers, 1);
+            if (atomic_load(&c->active_writers) != 0) atomic_store(&c->bad, 1);
+            atomic_fetch_sub(&c->active_readers, 1);
+            mrw_rdunlock(&c->rw);
+            continue;
+        }
+        mrw_rdlock(&c->rw);
+        atomic_fetch_add(&c->active_readers, 1);
+        if (atomic_load(&c->active_writers) != 0) atomic_store(&c->bad, 1);
+        atomic_fetch_sub(&c->active_readers, 1);
+        mrw_rdunlock(&c->rw);
+    }
+    return NULL;
+}
+
+LT_TEST(mrw_rwlock_rwaiter_and_madv_pageout)
+{
+    /* Verify MRW_RWAITER handoff and zero lost wakeups under reader/writer contention. */
+    struct mrw_stress_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    atomic_init(&ctx.rw.w, 0);
+    pthread_t wr[3], rd[6];
+    for (int i = 0; i < 3; i++) pthread_create(&wr[i], NULL, mrw_writer_fn, &ctx);
+    for (int i = 0; i < 6; i++) pthread_create(&rd[i], NULL, mrw_reader_fn, &ctx);
+    for (int i = 0; i < 3; i++) pthread_join(wr[i], NULL);
+    for (int i = 0; i < 6; i++) pthread_join(rd[i], NULL);
+    LT_EQ(atomic_load(&ctx.bad), 0);
+    LT_EQ(atomic_load(&ctx.val), 1200);
+    LT_EQ(atomic_load(&ctx.rw.w), 0);
+
+    /* Multi-page LX_MADV_COLD and LX_MADV_PAGEOUT map to Darwin MADV_DONTNEED without destroying data. */
+    up();
+    int64_t a = MMAP(0, 0x10000, RW, PA);
+    uint64_t hp = HP_UP((uint64_t)a);
+    for (int p = 0; p < 3; p++) memset(H(hp + (uint64_t)p * 0x4000), (uint8_t)(0x21 + p), 0x4000);
+    LT_EQ(MADV(hp, 0xc000, LX_MADV_COLD), 0);
+    LT_EQ(MADV(hp, 0xc000, LX_MADV_PAGEOUT), 0);
+    for (int p = 0; p < 3; p++) {
+        uint8_t *pg = H(hp + (uint64_t)p * 0x4000);
+        LT_EQ(pg[0], (uint8_t)(0x21 + p));
+        LT_EQ(pg[0x3fff], (uint8_t)(0x21 + p));
+    }
+    down();
+}
+
 int main(void)
 {
     LT_RUN(brk_semantics);
@@ -495,5 +575,6 @@ int main(void)
     LT_RUN(pkeys_and_shadow_stack);
     LT_RUN(maps_exact_format);
     LT_RUN(futex_keys);
+    LT_RUN(mrw_rwlock_rwaiter_and_madv_pageout);
     return lt_finish();
 }

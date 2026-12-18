@@ -119,23 +119,28 @@ static int64_t pipe_fcntl(lkd_task *t, lkd_fdobj *o, uint32_t cmd, uint64_t arg)
     return -LX_EINVAL;
 }
 
-static uint32_t pipe_poll(lkd_fdobj *o, uint32_t want)
+static uint32_t pipe_poll_hrev(lkd_fdobj *o, uint32_t want, short hrev)
 {
-    struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT };
-    if (poll(&p, 1, 0) < 0) return 0;
     uint32_t ev = 0;
-    if ((atomic_load(&o->status_flags) & LX_O_ACCMODE) == LX_O_WRONLY && (p.revents & POLLHUP)) {
+    if ((atomic_load(&o->status_flags) & LX_O_ACCMODE) == LX_O_WRONLY && (hrev & POLLHUP)) {
         /* write end whose readers are gone: Linux pipe_poll gives EPOLLERR and, while the pipe is not
          * full, EPOLLOUT (a write returns EPIPE at once); never HUP or IN. macOS reports IN|HUP here
          * (MESURE, request net-1). A full pipe without readers is reported OUT too (gap: Linux ERR only). */
         ev = LX_POLLOUT | LX_POLLWRNORM | LX_POLLERR;
         return ev & (want | LX_POLLERR);
     }
-    if (p.revents & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
-    if (p.revents & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
-    if (p.revents & POLLHUP) ev |= LX_POLLHUP;
-    if (p.revents & POLLERR) ev |= LX_POLLERR;
+    if (hrev & POLLIN) ev |= LX_POLLIN | LX_POLLRDNORM;
+    if (hrev & POLLOUT) ev |= LX_POLLOUT | LX_POLLWRNORM;
+    if (hrev & POLLHUP) ev |= LX_POLLHUP;
+    if (hrev & POLLERR) ev |= LX_POLLERR;
     return ev & (want | LX_POLLHUP | LX_POLLERR);
+}
+
+static uint32_t pipe_poll(lkd_fdobj *o, uint32_t want)
+{
+    struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT };
+    if (poll(&p, 1, 0) < 0) return 0;
+    return pipe_poll_hrev(o, want, p.revents);
 }
 
 /* pipefs inode: mode S_IFIFO|0600, owner the creator, st_dev of pipefs, nlink 1 (fs/pipe.c
@@ -182,7 +187,7 @@ static int pipe_export(lkd_fdobj *o, int *hfds, int cap)
 
 const lkd_fd_ops fs_pipe_ops = {
     .name = "pipe", .read = pipe_read, .write = pipe_write, .ioctl = pipe_ioctl, .fcntl = pipe_fcntl,
-    .poll = pipe_poll, .fstat = pipe_fstat, .fsync = pipe_fsync, .describe = pipe_describe, .export_fds = pipe_export,
+    .poll = pipe_poll, .poll_hrev = pipe_poll_hrev, .fstat = pipe_fstat, .fsync = pipe_fsync, .describe = pipe_describe, .export_fds = pipe_export,
 };
 
 int lkd_fs_pipe_adopt(int host_fd, uint32_t status_flags, lkd_fdobj **out)

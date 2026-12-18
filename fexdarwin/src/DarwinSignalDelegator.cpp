@@ -36,6 +36,7 @@ extern "C" uint64_t fexdarwin_lkd_window_size(void);
 extern "C" int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot);
 extern "C" int fexdarwin_lkd_code_write_fault(uint64_t gva);
 extern "C" int fexdarwin_lkd_code_watched(uint64_t gva);
+extern "C" void fexdarwin_lkd_note_validated(uint64_t gva);
 extern "C" int fexdarwin_lkd_guard_fault(uint64_t gva, int write, uint64_t* page);
 extern "C" void fexdarwin_lkd_guard_close(uint64_t page);
 extern "C" int fexdarwin_lkd_guard_store(uint64_t gva);
@@ -284,6 +285,7 @@ bool DarwinSignalDelegator::HandleSmcWrite(GuestThread* T, int Sig, siginfo_t* I
     // enough: another thread may have unwatched the page in between, and a translation that started before the mark
     // may end after it without watching the page.
     if (fexdarwin_lkd_code_watched(Fault) && CodeValidation::NoteWriteFault(PageBase)) {
+      fexdarwin_lkd_note_validated(PageBase);
       InvalidateGuestCodeRange(Th, PageBase, FEXCore::Utils::FEX_HOST_PAGE_SIZE);
       if (HitchLog::Enabled() || G->Opt.TraceSignals) {
         Say("[fexdarwin] pid %d: host page %#llx keeps being rewritten while its code runs; its translations now check their bytes\n",

@@ -11,6 +11,7 @@ LKD_WEAK int lkd_mm_check_range(uint64_t gva, size_t len, int need_write)
 }
 
 LKD_WEAK uint64_t lkd_mm_window_size(void) { return 0; }
+LKD_WEAK uint64_t lkd_mm_vma_count(void) { return 0; }
 LKD_WEAK int lkd_mm_code_write_fault(uint64_t gva) { (void)gva; return 0; }
 LKD_WEAK int lkd_mm_watch_code(uint64_t gva, uint64_t len) { (void)gva; (void)len; return 0; }
 LKD_WEAK int lkd_mm_code_watched(uint64_t gva) { (void)gva; return 0; }

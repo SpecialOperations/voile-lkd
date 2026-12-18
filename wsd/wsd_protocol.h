@@ -59,6 +59,10 @@ enum {
   WSD_AUDIO_OPEN_INPUT = 34, /* wsd_audio_open + 1 fd: an input stream (the default microphone) writing a shared ring */
   WSD_SET_DISPLAY_MODE = 35, /* wsd_display_mode: the size the client's game switched the display to, see PROTOCOL.md */
   WSD_CLIPBOARD_SET = 36,    /* UTF-8 text: update the Mac's general pasteboard from the Windows clipboard */
+  WSD_BUFFER_ATTACH_SURFACE = 37, /* wsd_buffer_attach_surface: attach IOSurface via Mach port or IOSurfaceID */
+  WSD_EVENT_IMPORT = 38,     /* wsd_event_import: import MTLSharedEvent send right from Mach stash */
+  WSD_EVENT_DESTROY = 39,    /* wsd_event_destroy: release imported MTLSharedEvent */
+  WSD_PRESENT_REGION2 = 40,  /* wsd_present_region2: overlay present with optional GPU wait/signal event */
 };
 
 /* server -> client */
@@ -82,6 +86,7 @@ enum {
   WSD_EV_DISPLAY = 117,    /* wsd_hello_reply: the main screen changed (size, scale, refresh rate or work area) */
   WSD_EV_APP_DEACTIVATED = 118, /* no payload: another app became the active one (Cmd-Tab, a click, a link opened) */
   WSD_EV_CLIPBOARD = 119,       /* UTF-8 text: the Mac's general pasteboard changed */
+  WSD_EV_MACH_PORT = 120,       /* wsd_ev_mach_port: bootstrap service name for Mach port transfer */
 };
 
 enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
@@ -257,6 +262,37 @@ struct wsd_ev_presented {
 struct wsd_ev_release { uint32_t buffer_id; uint32_t shown; uint64_t serial; };
 struct wsd_ev_error { uint32_t request_type; int32_t code; };
 
+enum { WSD_MACH_CAP_IOSURFACE = 1u << 0, WSD_MACH_CAP_SHARED_EVENT = 1u << 1 };
+struct wsd_ev_mach_port {
+  uint32_t server_pid;
+  uint32_t flags;        /* WSD_MACH_CAP_* */
+  char service_name[56]; /* com.obelisk.wsd.mach.<pid> */
+};
+struct wsd_buffer_attach_surface {
+  uint32_t buffer_id;
+  uint32_t width, height;
+  uint32_t format;       /* WSD_FMT_* */
+  uint64_t mach_token;   /* token stashed over Mach port service, or 0 for global iosurface_id */
+  uint32_t iosurface_id;
+  uint32_t flags;
+};
+struct wsd_event_import {
+  uint32_t event_id;
+  uint32_t flags;
+  uint64_t mach_token;
+};
+struct wsd_event_destroy {
+  uint32_t event_id;
+  uint32_t reserved;
+};
+struct wsd_present_region2 {
+  struct wsd_present_region region;
+  uint32_t wait_event_id;   /* 0 = none */
+  uint32_t signal_event_id; /* 0 = none */
+  uint64_t wait_value;
+  uint64_t signal_value;
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define WSD_ASSERT_SIZE(t, n) _Static_assert(sizeof(struct t) == (n), #t " layout")
 #elif defined(__cplusplus)
@@ -282,5 +318,10 @@ WSD_ASSERT_SIZE(wsd_ev_button, 32);
 WSD_ASSERT_SIZE(wsd_ev_motion, 24);
 WSD_ASSERT_SIZE(wsd_ev_presented, 56);
 WSD_ASSERT_SIZE(wsd_ev_release, 16);
+WSD_ASSERT_SIZE(wsd_ev_mach_port, 64);
+WSD_ASSERT_SIZE(wsd_buffer_attach_surface, 32);
+WSD_ASSERT_SIZE(wsd_event_import, 16);
+WSD_ASSERT_SIZE(wsd_event_destroy, 8);
+WSD_ASSERT_SIZE(wsd_present_region2, 64);
 
 #endif

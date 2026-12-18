@@ -110,6 +110,7 @@ typedef struct vtree {
     /* Views of shared objects (vt_view): one entry per object and placement, see vt_views_add. */
     struct vt_view *views;
     uint32_t nviews, views_cap, views_live, views_last;
+    _Atomic uint64_t *vma_gen;
 } vtree;
 
 /* A placement of a shared object in the address space: every VF_HOSTSHARED VMA of the object whose host offset 0
@@ -165,7 +166,8 @@ uint64_t vt_search(const vtree *t, uint64_t len, uint64_t low, uint64_t high, ui
 typedef struct { _Atomic uint32_t w; } mm_rwlock;
 #define MRW_READERS 0x0000ffffu
 #define MRW_WAITER  0x00010000u
-#define MRW_WAITERS 0x7fff0000u
+#define MRW_WAITERS 0x3fff0000u
+#define MRW_RWAITER 0x40000000u
 #define MRW_WRITER  0x80000000u
 
 static inline void mrw_rdlock(mm_rwlock *l)
@@ -175,6 +177,11 @@ static inline void mrw_rdlock(mm_rwlock *l)
         if (!(s & (MRW_WRITER | MRW_WAITERS))) {
             if (atomic_compare_exchange_weak_explicit(&l->w, &s, s + 1, memory_order_acquire, memory_order_relaxed)) return;
             continue;
+        }
+        if (!(s & MRW_RWAITER)) {
+            if (!atomic_compare_exchange_weak_explicit(&l->w, &s, s | MRW_RWAITER, memory_order_relaxed, memory_order_relaxed))
+                continue;
+            s |= MRW_RWAITER;
         }
         (void)os_sync_wait_on_address(&l->w, s, sizeof l->w, OS_SYNC_WAIT_ON_ADDRESS_NONE);
         s = atomic_load_explicit(&l->w, memory_order_relaxed);
@@ -192,7 +199,7 @@ static inline int mrw_tryrdlock(mm_rwlock *l)
 static inline void mrw_rdunlock(mm_rwlock *l)
 {
     uint32_t s = atomic_fetch_sub_explicit(&l->w, 1, memory_order_release) - 1;
-    if (!(s & MRW_READERS) && (s & MRW_WAITERS))
+    if (!(s & MRW_READERS) && (s & (MRW_WAITERS | MRW_RWAITER)))
         (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
@@ -213,11 +220,11 @@ static inline void mrw_wrlock(mm_rwlock *l)
     }
 }
 
-/* Waiting readers leave no trace in the word: always wake. Writes (map changes) are rare next to reads. */
 static inline void mrw_wrunlock(mm_rwlock *l)
 {
-    atomic_fetch_and_explicit(&l->w, ~MRW_WRITER, memory_order_release);
-    (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    uint32_t prev = atomic_fetch_and_explicit(&l->w, ~(MRW_WRITER | MRW_RWAITER), memory_order_release);
+    if (prev & (MRW_WAITERS | MRW_RWAITER))
+        (void)os_sync_wake_by_address_all(&l->w, sizeof l->w, OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
 #define MM_GUARD_GEN_SLOTS 65536u /* hashed by host page: few collisions between the pages a game protects and its hot guarded ones */
@@ -226,6 +233,9 @@ struct lkd_mm {
     _Atomic int refs;
     pthread_mutex_t lock;        /* mmap_lock, LKD_RANK_MM */
     mm_rwlock vlock;             /* VMA leaf lock, LKD_RANK_VMA: tree readers vs writers */
+    /* Even when quiescent, odd while a VMA writer holds vlock; bumped with release ordering on every
+     * VMA tree or protection mutation so the lock-free TLS VMA cache invalidates on any change. */
+    _Atomic uint64_t vma_gen;
     /* What the engine caches about a guarded host page (lkd_mm_guard_aliases) is valid while the generation of that
      * page keeps the value read with the cache. It changes when a protection in the page may have changed
      * (mm_host_refresh over it), and for every page when a mapping may have (mm_wlock, mm_wunlock). One counter per
@@ -246,7 +256,9 @@ struct lkd_mm {
      * reclaimed meanwhile show up at the next refresh: RSS is up to MM_RSS_TTL_NS old. */
     uint64_t map_gen, rss_gen;
     int64_t rss_ns;
+    int64_t hiwater_rss_ns;
     uint64_t rss_anon, rss_file, rss_shmem;
+    _Atomic int watch_active;
 };
 
 /* Window (one per host process). */
@@ -311,7 +323,7 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
 int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end);  /* re-apply I2 on host pages */
 int mm_page_union(lkd_mm *mm, uint64_t p);                      /* I2: union of the sub-pages' rights (VMA lock held) */
 int mm_page_guarded(lkd_mm *mm, uint64_t p);                    /* guarded host page, see mm.c (VMA lock held) */
-extern _Atomic int mm_any_guarded;
+#define mm_any_guarded lkd_mm_any_guarded
 void mm_guard_open_range(lkd_mm *mm, uint64_t gva, uint64_t len, int write); /* LKD copies: open the guarded pages of the range */
 void mm_host_cleanup(lkd_mm *mm, uint64_t start, uint64_t end); /* I1/I2 after VMAs left [start,end) */
 int mm_fill(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e); /* zero or file content into [s,e) */
@@ -344,6 +356,8 @@ void mm_watch_clear_all(void);
 void mm_watch_fork_child(void);
 void mm_unwatch_range(uint64_t p, uint64_t q);          /* host pages [p, q), any size */
 uint64_t mm_next_watched(uint64_t p, uint64_t q);      /* first watched host page in [p, q), or q */
+uint64_t mm_next_validated(uint64_t p, uint64_t q);    /* first SMC-validated host page in [p, q), or q */
+int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e, int had_exec);
 int mm_same_object(const struct mm_backing *a, const struct mm_backing *b); /* same shared object */
 /* Host pages of this process that map the same bytes of a shared object as host page p, p included (at
  * most cap). VMA read lock taken inside. */

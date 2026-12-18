@@ -210,7 +210,7 @@ LT_TEST(affinity_and_sched)
     LT_ERRNO(SC3(sched_setaffinity, 0, 8, P(&none)), LX_EINVAL);
     uint64_t all = ~0ull;
     LT_EQ(SC3(sched_setaffinity, 0, 8, P(&all)), 0);
-    LT_EQ(SC0(sched_yield), 0);
+    for (int i = 0; i < 80; i++) LT_EQ(SC0(sched_yield), 0);
     LT_EQ(SC1(sched_get_priority_max, LX_SCHED_FIFO), 99);
     LT_EQ(SC1(sched_get_priority_min, LX_SCHED_RR), 1);
     LT_EQ(SC1(sched_get_priority_max, LX_SCHED_OTHER), 0);
@@ -315,8 +315,8 @@ LT_TEST(prctl_options)
     LT_EQ(SC2(prctl, LX_PR_GET_TID_ADDRESS, P(&addr)), 0);
     LT_EQ(addr, 0xdead0);
     T->clear_child_tid = 0;
-    LT_ERRNO(SC1(prctl, LX_PR_GET_SECCOMP), LX_EINVAL);  /* modeled kernel without CONFIG_SECCOMP */
-    LT_ERRNO(SC2(prctl, LX_PR_SET_SECCOMP, 1), LX_EINVAL);
+    LT_EQ(SC1(prctl, LX_PR_GET_SECCOMP), 0);
+    LT_ERRNO(SC2(prctl, LX_PR_SET_SECCOMP, 99), LX_EINVAL);
     LT_EQ(SC2(prctl, LX_PR_CAPBSET_READ, 0), 1);
     LT_ERRNO(SC2(prctl, LX_PR_CAPBSET_READ, 41), LX_EINVAL);
     LT_ERRNO(SC2(prctl, LX_PR_CAPBSET_DROP, 0), LX_EPERM);

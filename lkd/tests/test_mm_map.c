@@ -2,6 +2,7 @@
  * Linux references: mmap(2), munmap(2), mprotect(2) man pages and mm/mmap.c, mm/mprotect.c of v6.12.
  * Host access is probed with write(2)/read(2) on a pipe: the host kernel answers EFAULT for a page the
  * process may not read or write, which is the host page protection itself. */
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 
@@ -387,6 +388,136 @@ LT_TEST(find_nowait)
     down();
 }
 
+
+LT_TEST(vma_count_tracks_live_mm)
+{
+    up();
+    LT_EQ(lkd_mm_vma_count(), 0);
+    LT_EQ(lkd_mm_vma_count(), nvma());
+    int64_t a = MMAP(0, 0x3000, RW, PA, -1, 0);
+    LT_CHECK(a > 0);
+    LT_EQ(nvma(), 1);
+    LT_EQ(lkd_mm_vma_count(), 1);
+    LT_EQ(MPROTECT(a + 0x1000, 0x1000, LX_PROT_READ), 0);
+    LT_EQ(nvma(), 3);
+    LT_EQ(lkd_mm_vma_count(), 3);
+    LT_EQ(MPROTECT(a + 0x1000, 0x1000, RW), 0);
+    LT_EQ(nvma(), 1);
+    LT_EQ(lkd_mm_vma_count(), 1);
+    LT_EQ(MUNMAP(a, 0x3000), 0);
+    LT_EQ(nvma(), 0);
+    LT_EQ(lkd_mm_vma_count(), 0);
+    down();
+    LT_EQ(lkd_mm_vma_count(), 0);
+}
+
+
+struct vma_stress_ctx {
+    lkd_mm *mm;
+    uint64_t addr;
+    _Atomic int stop;
+    _Atomic int bad;
+};
+static void *vma_stress_reader(void *p)
+{
+    struct vma_stress_ctx *ctx = p;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        uint64_t g0 = atomic_load_explicit(&ctx->mm->vma_gen, memory_order_acquire);
+        int r = mm_check_range_mm(ctx->mm, ctx->addr, 64, 0, 0);
+        int w = mm_check_range_mm(ctx->mm, ctx->addr, 64, 1, 0);
+        uint64_t g1 = atomic_load_explicit(&ctx->mm->vma_gen, memory_order_acquire);
+        if (r != 0 && r != -LX_EFAULT) { atomic_fetch_add(&ctx->bad, 1); break; }
+        if (w != 0 && w != -LX_EFAULT) { atomic_fetch_add(&ctx->bad, 1); break; }
+        if (g0 == g1 && (g0 & 1) == 0 && w == 0 && r != 0) { atomic_fetch_add(&ctx->bad, 1); break; }
+    }
+    /* Verify this thread's own TLS cache sees the final PROT_NONE state. */
+    if (mm_check_range_mm(ctx->mm, ctx->addr, 64, 0, 0) != -LX_EFAULT)
+        atomic_fetch_add(&ctx->bad, 1);
+    return NULL;
+}
+
+LT_TEST(vma_cache_hit_and_invalidation)
+{
+    up();
+    /* 1. Lock-free 2-slot hit proof: warm 2 distinct VMAs, hold vlock as writer on the SAME thread,
+     *    and verify both hit without deadlocking. */
+    int64_t a = MMAP(0, 0x4000, RW, PA, -1, 0);
+    int64_t b = MMAP(0, 0x4000, LX_PROT_READ, PA, -1, 0);
+    int64_t c = MMAP(0, 0x4000, RW, PA, -1, 0);
+    LT_CHECK(a > 0 && b > 0 && c > 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a, 64, 1, 0), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)b, 64, 0, 0), 0);
+
+    mrw_wrlock(&T->mm->vlock);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a, 64, 1, 0), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a + 0x1000, 128, 0, 0), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)b, 64, 0, 0), 0);
+    mrw_wrunlock(&T->mm->vlock);
+
+    /* 2. 2-slot LRU eviction: touch a (MRU, evicts b next), then c -> a and c are cached. */
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a, 64, 0, 0), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)c, 64, 1, 0), 0);
+    mrw_wrlock(&T->mm->vlock);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a, 64, 1, 0), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)c, 64, 1, 0), 0);
+    mrw_wrunlock(&T->mm->vlock);
+
+    /* 3. Invalidation on mprotect (RW -> RO -> PROT_NONE) */
+    uint64_t g0 = atomic_load(&T->mm->vma_gen);
+    LT_EQ(g0 & 1, 0);
+    LT_EQ(MPROTECT((uint64_t)a, 0x4000, LX_PROT_READ), 0);
+    uint64_t g1 = atomic_load(&T->mm->vma_gen);
+    LT_CHECK(g1 > g0 && (g1 & 1) == 0);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)a, 64, 1, 0), LX_EFAULT);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a, 64, 0, 0), 0);
+    LT_EQ(MPROTECT((uint64_t)a, 0x4000, LX_PROT_NONE), 0);
+    uint64_t g2 = atomic_load(&T->mm->vma_gen);
+    LT_CHECK(g2 > g1 && (g2 & 1) == 0);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)a, 64, 0, 0), LX_EFAULT);
+
+    /* 4. Invalidation on munmap (partial middle), MAP_FIXED overwrite, and mremap shrink */
+    LT_EQ(MPROTECT((uint64_t)a, 0x4000, RW), 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)a + 0x1000, 64, 1, 0), 0);
+    LT_EQ(MUNMAP((uint64_t)a + 0x1000, 0x1000), 0);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)a + 0x1000, 64, 0, 0), LX_EFAULT);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)c, 64, 1, 0), 0);
+    LT_EQ(MMAP((uint64_t)c, 0x4000, LX_PROT_READ, PA | LX_MAP_FIXED, -1, 0), c);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)c, 64, 1, 0), LX_EFAULT);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)c, 64, 0, 0), 0);
+    int64_t rc = sc(LKD_NR_mremap, (uint64_t)c, 0x4000, 0x2000, 0, 0, 0);
+    LT_EQ(rc, c);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)c + 0x2000, 64, 0, 0), LX_EFAULT);
+
+    /* 5. ABA safety across mm destroy + recreate */
+    int64_t d = MMAP(0, 0x2000, RW, PA, -1, 0);
+    LT_CHECK(d > 0);
+    LT_EQ(mm_check_range_mm(T->mm, (uint64_t)d, 64, 1, 0), 0);
+    down();
+    up();
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)d, 64, 0, 0), LX_EFAULT);
+
+    /* 6. Concurrent multi-thread reader/writer stress */
+    int64_t s = MMAP(0, 0x4000, RW, PA, -1, 0);
+    LT_CHECK(s > 0);
+    struct vma_stress_ctx ctx = { T->mm, (uint64_t)s, 0, 0 };
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, vma_stress_reader, &ctx);
+    for (int i = 0; i < 2000; i++) {
+        uint32_t prot = (i % 3 == 0) ? LX_PROT_READ : (i % 3 == 1) ? LX_PROT_NONE : RW;
+        LT_EQ(MPROTECT((uint64_t)s, 0x4000, prot), 0);
+        if ((i & 15) == 0) {
+            int64_t tmp = MMAP(0, 0x1000, RW, PA, -1, 0);
+            if (tmp > 0) LT_EQ(MUNMAP((uint64_t)tmp, 0x1000), 0);
+        }
+    }
+    LT_EQ(MPROTECT((uint64_t)s, 0x4000, LX_PROT_NONE), 0);
+    atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    LT_EQ(atomic_load(&ctx.bad), 0);
+    LT_ERRNO(mm_check_range_mm(T->mm, (uint64_t)s, 64, 0, 0), LX_EFAULT);
+    down();
+}
+
 int main(void)
 {
     LT_RUN(anon_private_basic);
@@ -403,5 +534,7 @@ int main(void)
     LT_RUN(check_range_rules);
     LT_RUN(one_address_space_per_process);
     LT_RUN(find_nowait);
+    LT_RUN(vma_count_tracks_live_mm);
+    LT_RUN(vma_cache_hit_and_invalidation);
     return lt_finish();
 }
