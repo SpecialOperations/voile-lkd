@@ -32,6 +32,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <stdatomic.h>
+#include <strings.h>
 #include <IOSurface/IOSurface.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
@@ -81,6 +82,7 @@ extern kern_return_t bootstrap_register2(mach_port_t bp, const char *service_nam
 #define WSD_MACH_KIND_IOSURFACE    1u
 #define WSD_MACH_KIND_SHARED_EVENT 2u
 #define WSD_MACH_STASH_CAP 256
+#define WSD_MACH_STASH_TTL_NS (30ULL * NSEC_PER_SEC)
 
 struct wsd_mach_wire_msg {
   mach_msg_header_t hdr;
@@ -96,6 +98,7 @@ struct wsd_mach_stash_entry {
   uint64_t token;
   uint32_t kind;
   mach_port_t port;
+  uint64_t stashed_ns;
 };
 
 static mach_port_t g_mach_recv_port = MACH_PORT_NULL;
@@ -105,64 +108,95 @@ static dispatch_queue_t g_mach_queue;
 static dispatch_source_t g_mach_src;
 static pthread_mutex_t g_mach_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct wsd_mach_stash_entry g_mach_stash[WSD_MACH_STASH_CAP];
-static size_t g_mach_stash_next;
 
 static void wsd_mach_dealloc_send(mach_port_t port) {
   if (port == MACH_PORT_NULL || port == MACH_PORT_DEAD) return;
   mach_port_deallocate(mach_task_self(), port);
 }
 
+static void wsd_mach_stash_clear_slot(size_t i) {
+  wsd_mach_dealloc_send(g_mach_stash[i].port);
+  g_mach_stash[i].sender_pid = 0;
+  g_mach_stash[i].token = 0;
+  g_mach_stash[i].kind = 0;
+  g_mach_stash[i].port = MACH_PORT_NULL;
+  g_mach_stash[i].stashed_ns = 0;
+}
+
+static void wsd_mach_stash_expire_locked(uint64_t now) {
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].port != MACH_PORT_NULL &&
+        now > g_mach_stash[i].stashed_ns &&
+        now - g_mach_stash[i].stashed_ns > WSD_MACH_STASH_TTL_NS) {
+      wsd_mach_stash_clear_slot(i);
+    }
+  }
+}
+
 static void wsd_mach_stash_put(pid_t sender_pid, uint64_t token, uint32_t kind, mach_port_t port) {
-  if (sender_pid <= 0 || !token || port == MACH_PORT_NULL || port == MACH_PORT_DEAD) {
+  if (sender_pid <= 0 || !token ||
+      (kind != WSD_MACH_KIND_IOSURFACE && kind != WSD_MACH_KIND_SHARED_EVENT) ||
+      port == MACH_PORT_NULL || port == MACH_PORT_DEAD) {
     wsd_mach_dealloc_send(port);
     return;
   }
   pthread_mutex_lock(&g_mach_lock);
+  uint64_t now = now_ns();
+  wsd_mach_stash_expire_locked(now);
   for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
-    if (g_mach_stash[i].sender_pid == sender_pid &&
-        g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
         g_mach_stash[i].port != MACH_PORT_NULL) {
       wsd_mach_dealloc_send(g_mach_stash[i].port);
+      g_mach_stash[i].sender_pid = sender_pid;
       g_mach_stash[i].port = port;
+      g_mach_stash[i].stashed_ns = now;
       pthread_mutex_unlock(&g_mach_lock);
       return;
     }
   }
-  size_t start = g_mach_stash_next % WSD_MACH_STASH_CAP;
-  size_t idx = start;
+  size_t idx = 0;
   BOOL found_empty = NO;
-  for (size_t n = 0; n < WSD_MACH_STASH_CAP; n++) {
-    size_t cand = (start + n) % WSD_MACH_STASH_CAP;
-    if (g_mach_stash[cand].port == MACH_PORT_NULL) {
-      idx = cand;
+  uint64_t oldest_ns = UINT64_MAX;
+  size_t oldest_idx = 0;
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].port == MACH_PORT_NULL) {
+      idx = i;
       found_empty = YES;
       break;
     }
+    if (g_mach_stash[i].stashed_ns < oldest_ns) {
+      oldest_ns = g_mach_stash[i].stashed_ns;
+      oldest_idx = i;
+    }
   }
   if (!found_empty) {
-    wsd_mach_dealloc_send(g_mach_stash[idx].port);
+    idx = oldest_idx;
+    wsd_mach_stash_clear_slot(idx);
   }
   g_mach_stash[idx].sender_pid = sender_pid;
   g_mach_stash[idx].token = token;
   g_mach_stash[idx].kind = kind;
   g_mach_stash[idx].port = port;
-  g_mach_stash_next = (idx + 1) % WSD_MACH_STASH_CAP;
+  g_mach_stash[idx].stashed_ns = now;
   pthread_mutex_unlock(&g_mach_lock);
 }
 
-static mach_port_t wsd_mach_stash_pop(pid_t sender_pid, uint64_t token, uint32_t kind) {
-  if (sender_pid <= 0 || !token) return MACH_PORT_NULL;
+static mach_port_t wsd_mach_stash_pop(uint64_t token, uint32_t kind) {
+  if (!token || (kind != WSD_MACH_KIND_IOSURFACE && kind != WSD_MACH_KIND_SHARED_EVENT))
+    return MACH_PORT_NULL;
   mach_port_t out = MACH_PORT_NULL;
   pthread_mutex_lock(&g_mach_lock);
+  uint64_t now = now_ns();
+  wsd_mach_stash_expire_locked(now);
   for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
-    if (g_mach_stash[i].sender_pid == sender_pid &&
-        g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
+    if (g_mach_stash[i].token == token && g_mach_stash[i].kind == kind &&
         g_mach_stash[i].port != MACH_PORT_NULL) {
       out = g_mach_stash[i].port;
+      g_mach_stash[i].port = MACH_PORT_NULL;
       g_mach_stash[i].sender_pid = 0;
       g_mach_stash[i].token = 0;
       g_mach_stash[i].kind = 0;
-      g_mach_stash[i].port = MACH_PORT_NULL;
+      g_mach_stash[i].stashed_ns = 0;
       break;
     }
   }
@@ -175,11 +209,17 @@ static void wsd_mach_stash_purge_pid(pid_t sender_pid) {
   pthread_mutex_lock(&g_mach_lock);
   for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
     if (g_mach_stash[i].sender_pid == sender_pid && g_mach_stash[i].port != MACH_PORT_NULL) {
-      wsd_mach_dealloc_send(g_mach_stash[i].port);
-      g_mach_stash[i].sender_pid = 0;
-      g_mach_stash[i].token = 0;
-      g_mach_stash[i].kind = 0;
-      g_mach_stash[i].port = MACH_PORT_NULL;
+      wsd_mach_stash_clear_slot(i);
+    }
+  }
+  pthread_mutex_unlock(&g_mach_lock);
+}
+
+static void wsd_mach_stash_purge_all(void) {
+  pthread_mutex_lock(&g_mach_lock);
+  for (size_t i = 0; i < WSD_MACH_STASH_CAP; i++) {
+    if (g_mach_stash[i].port != MACH_PORT_NULL) {
+      wsd_mach_stash_clear_slot(i);
     }
   }
   pthread_mutex_unlock(&g_mach_lock);
@@ -268,8 +308,26 @@ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see 
 static int g_render_percent = 100; /* --render-percent, 1 to 100 (PROTOCOL.md, "Render percent") */
 static double g_render_fraction;
 static BOOL g_spatial_upscale;
+static double g_metalfx_output_scale = 0.0;
+typedef NS_ENUM(NSInteger, WsdFrameGenMode) {
+  WsdFrameGenModeAdaptive = 0,
+  WsdFrameGenModeForce = 1,
+  WsdFrameGenModeOff = 2,
+};
+static WsdFrameGenMode g_frame_gen_mode = WsdFrameGenModeAdaptive;
 static BOOL g_frame_gen;
 static BOOL g_frame_gen_force;
+static double g_gpuSchedWaitEmaNs;
+static BOOL g_gpuSchedWaitInit;
+static double g_gpuFenceWaitEmaNs;
+static BOOL g_gpuFenceWaitInit;
+
+static void reset_overlay_gpu_wait_emas(void) {
+  g_gpuSchedWaitEmaNs = 0.0;
+  g_gpuSchedWaitInit = NO;
+  g_gpuFenceWaitEmaNs = 0.0;
+  g_gpuFenceWaitInit = NO;
+}
 static BOOL g_voice_processing;
 static BOOL g_headless;
 static BOOL g_low_latency;
@@ -465,7 +523,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 @property MTLPixelFormat fgFormat;
 @property int fgCurSlot;
 @property BOOL fgHasHistory, fgResetHistory, fgRealPending, fgActive;
-@property int fgSlowStreak, fgFastStreak, fgTooSlowStreak;
+@property int fgSlowStreak, fgDisengageStreak;
 @property uint64_t fgLastFrameNs, fgLastClientNs, fgSmoothIntervalNs, fgInterpTickNs, fgCooldownUntilNs;
 @property NSUInteger fgPresented;
 @property uint64_t fgGpuSumNs;
@@ -2236,7 +2294,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     }
     if (changed) {
       self.layer.maximumDrawableCount = 3;
-      self.layer.displaySyncEnabled = YES;
+      self.layer.displaySyncEnabled = !should_disable_display_sync();
       self.redisplay = YES;
       LOG("window %u: direct-to-display OFF (overlay sublayer)", self.windowId);
     }
@@ -2476,6 +2534,24 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (self.overlay) [self.overlay tickPlane];
 }
 
+- (CGSize)cappedSpatialSizeForSourceWidth:(NSUInteger)bufWidth height:(NSUInteger)bufHeight
+                                layerWidth:(NSUInteger)layerWidth layerHeight:(NSUInteger)layerHeight {
+  NSUInteger width = layerWidth, height = layerHeight;
+  if (g_metalfx_output_scale > 0.0) {
+    NSUInteger capW = (NSUInteger)(llround((double)bufWidth * g_metalfx_output_scale * 0.5) * 2LL);
+    NSUInteger capH = (NSUInteger)(llround((double)bufHeight * g_metalfx_output_scale * 0.5) * 2LL);
+    if (capW < width) width = capW;
+    if (capH < height) height = capH;
+    if (width > 1) width &= ~(NSUInteger)1u;
+    if (height > 1) height &= ~(NSUInteger)1u;
+  }
+  if (width < bufWidth || height < bufHeight ||
+      (width == bufWidth && height == bufHeight) ||
+      width > 8192 || height > 8192)
+    return CGSizeMake(bufWidth, bufHeight);
+  return CGSizeMake(width, height);
+}
+
 - (CGSize)presentationSizeForWidth:(NSUInteger)bufWidth height:(NSUInteger)bufHeight {
   if (self.isOverlay && self.base.directScanout && self.base.view) {
     /* Direct-to-Display requires exact native backing pixels matching the fullscreen view. */
@@ -2499,11 +2575,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     width = (NSUInteger)lround(bufWidth * backing / guestScale.x);
     height = (NSUInteger)lround(bufHeight * backing / guestScale.y);
   }
-  if (width < bufWidth || height < bufHeight ||
-      (width == bufWidth && height == bufHeight) ||
-      width > 8192 || height > 8192)
-    return CGSizeMake(bufWidth, bufHeight);
-  return CGSizeMake(width, height);
+  return [self cappedSpatialSizeForSourceWidth:bufWidth height:bufHeight layerWidth:width layerHeight:height];
 }
 
 - (void)resetFrameGen {
@@ -2520,8 +2592,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   self.fgRealPending = NO;
   self.fgActive = NO;
   self.fgSlowStreak = 0;
-  self.fgFastStreak = 0;
-  self.fgTooSlowStreak = 0;
+  self.fgDisengageStreak = 0;
   self.fgLastFrameNs = 0;
   self.fgLastClientNs = 0;
   self.fgSmoothIntervalNs = 0;
@@ -2696,12 +2767,16 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 - (void)disengageFrameGen {
   self.fgActive = NO;
   self.fgSlowStreak = 0;
-  self.fgFastStreak = 0;
-  self.fgTooSlowStreak = 0;
+  self.fgDisengageStreak = 0;
   self.fgHasHistory = NO;
   self.fgResetHistory = YES;
   self.fgRealPending = NO;
   self.fgGpuEmaNs = 0.0;
+  g_gpuSchedWaitEmaNs = 0.0;
+  g_gpuSchedWaitInit = NO;
+  if (g_frame_rate_cap == 0 && self.layer && self.layer.displaySyncEnabled) {
+    self.layer.displaySyncEnabled = NO;
+  }
 }
 
 - (void)tickPlane {
@@ -2760,6 +2835,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
   BOOL wantFBOnly = !(g_spatial_upscale && self.isOverlay && !direct);
   if (self.layer.framebufferOnly != wantFBOnly) self.layer.framebufferOnly = wantFBOnly;
+  BOOL wantDisplaySync = !should_disable_display_sync();
+  if (!self.fgActive && g_frame_rate_cap == 0) wantDisplaySync = NO;
+  if (self.layer.displaySyncEnabled != wantDisplaySync) self.layer.displaySyncEnabled = wantDisplaySync;
   if (self.unpresentedDrawables >= [self maxInFlightDrawables]) return;
   id<CAMetalDrawable> d = [self.layer nextDrawable];
   if (!d) return; /* keep it pending */
@@ -2803,43 +2881,54 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       smoothNs = smoothNs ? (uint64_t)(smoothNs * 0.8 + dtNs * 0.2) : dtNs;
     }
     BOOL longGap = dtNs == 0 || dtNs >= 250000000ULL;
-    BOOL isSlow = NO, isFast = NO, isTooSlow = NO;
-    if (!longGap) {
-      if (maxHz <= 61.0 && !g_frame_gen_force) {
-        /* On 60 Hz panels, only engage FrameGen when base framerate is 25-45 fps (22.2-40 ms)
-         * so 48-60 fps fluctuations never thrash optical flow or add 16.7 ms holdback. */
-        isSlow = (double)dtNs >= refreshNs * 1.333 && dtNs <= 40000000ULL;
-        isFast = (double)dtNs <= refreshNs * 1.20;
-        isTooSlow = dtNs > 40000000ULL;
-      } else {
-        isSlow = (double)dtNs >= refreshNs * 1.35;
-        isFast = (double)dtNs <= refreshNs * 1.20;
+    double realDtEmaNs = (double)smoothNs;
+    if (g_frame_gen_mode == WsdFrameGenModeOff) {
+      if (self.fgActive) [self disengageFrameGen];
+    } else if (g_frame_gen_mode == WsdFrameGenModeForce) {
+      if (longGap) {
+        self.fgHasHistory = NO;
+        self.fgResetHistory = YES;
+        self.fgRealPending = NO;
       }
-    }
-    BOOL gpuOverBudget = !g_frame_gen_force && self.fgGpuEmaNs > 0.55 * refreshNs;
-    if (!self.fgActive) {
-      if (isSlow && !gpuOverBudget && tick_ns >= self.fgCooldownUntilNs) {
-        if (++self.fgSlowStreak >= 3) {
-          self.fgActive = YES;
-          self.fgSlowStreak = 0;
-          self.fgFastStreak = 0;
-          self.fgTooSlowStreak = 0;
-        }
-      } else {
-        self.fgSlowStreak = 0;
-      }
-    } else if (longGap || gpuOverBudget) {
-      if (gpuOverBudget) self.fgCooldownUntilNs = tick_ns + 5 * NSEC_PER_SEC;
-      [self disengageFrameGen];
-    } else if (isTooSlow) {
-      self.fgFastStreak = 0;
-      if (++self.fgTooSlowStreak >= 3) [self disengageFrameGen];
-    } else if (isFast) {
-      self.fgTooSlowStreak = 0;
-      if (++self.fgFastStreak >= 12) [self disengageFrameGen];
+      self.fgActive = YES;
     } else {
-      self.fgFastStreak = 0;
-      self.fgTooSlowStreak = 0;
+      if (!self.fgActive) {
+        if (!longGap && realDtEmaNs > 0.0 && tick_ns >= self.fgCooldownUntilNs &&
+            realDtEmaNs >= 1.25 * refreshNs && realDtEmaNs <= 28000000.0 &&
+            g_gpuSchedWaitEmaNs < 0.22 * refreshNs &&
+            g_gpuFenceWaitEmaNs < 0.60 * realDtEmaNs) {
+          if (++self.fgSlowStreak >= 15) {
+            self.fgActive = YES;
+            self.fgSlowStreak = 0;
+            self.fgDisengageStreak = 0;
+            LOG("window %u: MetalFX FrameGen adaptive engaged (dt=%.2f ms, swait=%.2f ms, fwait=%.2f ms, fgexec=%.2f ms)",
+                self.windowId, realDtEmaNs / 1e6, g_gpuSchedWaitEmaNs / 1e6, g_gpuFenceWaitEmaNs / 1e6,
+                self.fgGpuEmaNs / 1e6);
+          }
+        } else {
+          self.fgSlowStreak = 0;
+        }
+      } else if (longGap) {
+        self.fgCooldownUntilNs = tick_ns + 2 * NSEC_PER_SEC;
+        [self disengageFrameGen];
+      } else {
+        BOOL nearRefresh = realDtEmaNs > 0.0 && realDtEmaNs < 1.12 * refreshNs;
+        BOOL queueSaturated = g_gpuSchedWaitEmaNs > 0.35 * refreshNs ||
+                              (realDtEmaNs > 0.0 && g_gpuFenceWaitEmaNs > 0.78 * realDtEmaNs);
+        BOOL execOverBudget = self.fgActive && self.fgGpuEmaNs > 0.45 * refreshNs;
+        BOOL tooSlow = realDtEmaNs > 31000000.0;
+        if (nearRefresh || queueSaturated || execOverBudget || tooSlow) {
+          if (++self.fgDisengageStreak >= 12) {
+            LOG("window %u: MetalFX FrameGen adaptive disengaged (dt=%.2f ms, swait=%.2f ms, fwait=%.2f ms, fgexec=%.2f ms)",
+                self.windowId, realDtEmaNs / 1e6, g_gpuSchedWaitEmaNs / 1e6, g_gpuFenceWaitEmaNs / 1e6,
+                self.fgGpuEmaNs / 1e6);
+            self.fgCooldownUntilNs = tick_ns + 2 * NSEC_PER_SEC;
+            [self disengageFrameGen];
+          }
+        } else {
+          self.fgDisengageStreak = 0;
+        }
+      }
     }
 
     if (!self.fgActive) {
@@ -2891,8 +2980,11 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   id<MTLFXSpatialScaler> scaler = nil;
   BOOL scaledDirectToDrawable = NO;
   if (g_spatial_upscale && self.isOverlay) {
-    [self prepareSpatialScalerForTexture:source width:srcWidth height:srcHeight
-                                  output:CGSizeMake(d.texture.width, d.texture.height)];
+    CGSize spatialSize = direct
+        ? [self cappedSpatialSizeForSourceWidth:srcWidth height:srcHeight
+                                     layerWidth:d.texture.width layerHeight:d.texture.height]
+        : CGSizeMake(d.texture.width, d.texture.height);
+    [self prepareSpatialScalerForTexture:source width:srcWidth height:srcHeight output:spatialSize];
     scaler = self.spatialScaler;
     if (scaler) {
       if (self.spatialDirectInput && (source.usage & scaler.colorTextureUsage) == scaler.colorTextureUsage) {
@@ -2981,6 +3073,10 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   WsdOnceFlag *drawFlag = [WsdOnceFlag new];
   self.unpresentedDrawables++;
   NSUInteger drawableWidth = d.texture.width, drawableHeight = d.texture.height;
+  NSUInteger spatialOutWidth = scaler ? scaler.outputWidth : drawableWidth;
+  NSUInteger spatialOutHeight = scaler ? scaler.outputHeight : drawableHeight;
+  BOOL isOverlayFrame = self.isOverlay;
+  BOOL usedWaitEv = (waitEv != nil);
   [d addPresentedHandler:^(id<MTLDrawable> dr) {
     struct wsd_ev_presented e2 = ev;
     e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
@@ -2999,7 +3095,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         if (scaler && sw && ((++sw.spatialPresented % 120) == 1))
           PERF_LOG("window %u: MetalFX Spatial showed frame %lu (%lux%lu -> %lux%lu)", sw.windowId,
                    (unsigned long)sw.spatialPresented, (unsigned long)srcWidth, (unsigned long)srcHeight,
-                   (unsigned long)drawableWidth, (unsigned long)drawableHeight);
+                   (unsigned long)spatialOutWidth, (unsigned long)spatialOutHeight);
         [sw.isOverlay ? sw.base : sw frameShownAt:now_ns()];
         if (sw.statLastNs && e2.presented_ns > sw.statLastNs) {
           uint64_t d = e2.presented_ns - sw.statLastNs;
@@ -3039,12 +3135,19 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
    * (2026-10-21: wsd crashed in libMTLHud on a nil layer). The command buffer keeps it until it completes. */
   CAMetalLayer *layer = self.layer;
   self.inFlightGpuBuffers++;
+  const CFTimeInterval commitMediaSec = CACurrentMediaTime();
   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
     (void)layer;
     BOOL ok = (c.status == MTLCommandBufferStatusCompleted);
-    uint64_t gpuNs = (ok && !redisplay && c.GPUEndTime > c.GPUStartTime)
-                         ? (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9)
-                         : 0;
+    double gpuStart = c.GPUStartTime;
+    double gpuEnd = c.GPUEndTime;
+    double gpuExecNs = (ok && gpuStart > 0.0 && gpuEnd > gpuStart)
+                           ? (gpuEnd - gpuStart) * 1e9
+                           : 0.0;
+    double gpuWaitNs = (ok && gpuStart > 0.0 && commitMediaSec > 0.0)
+                           ? fmax(0.0, gpuStart - commitMediaSec) * 1e9
+                           : 0.0;
+    uint64_t gpuNs = (!redisplay && gpuExecNs > 0.0) ? (uint64_t)gpuExecNs : 0;
     const char *errStr = !ok ? (c.error.localizedDescription.UTF8String ?: "unknown") : NULL;
     if (!ok) {
       if (ranFrameGen) LOG("window %u: MetalFX FrameGen failed: %s", ev.window_id, errStr);
@@ -3060,28 +3163,45 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         }
         if (ranFrameGen) { g_frame_gen = NO; [sw resetFrameGen]; }
         if (scaler) g_spatial_upscale = NO;
-      } else if (gpuNs && sw) {
-        if (ranFrameGen) {
-          if (sw.fgActive)
-            sw.fgGpuEmaNs = sw.fgGpuEmaNs > 0.0 ? (sw.fgGpuEmaNs * 0.8 + (double)gpuNs * 0.2) : (double)gpuNs;
-          sw.fgGpuSumNs += gpuNs;
-          if (++sw.fgGpuCount == 120) {
-            PERF_LOG("window %u: MetalFX FrameGen 120 generated frames (%lux%lu -> %lux%lu%s), GPU avg %.2f ms",
-                     sw.windowId, (unsigned long)srcWidth, (unsigned long)srcHeight,
-                     (unsigned long)drawableWidth, (unsigned long)drawableHeight,
-                     scaler ? "+spatial" : "", sw.fgGpuSumNs / 120.0 / 1e6);
-            sw.fgGpuSumNs = 0;
-            sw.fgGpuCount = 0;
+      } else {
+        if (gpuExecNs > 0.0) {
+          if (isOverlayFrame && !redisplay) {
+            if (usedWaitEv) {
+              g_gpuFenceWaitEmaNs = g_gpuFenceWaitInit
+                                        ? (g_gpuFenceWaitEmaNs * 0.8 + gpuWaitNs * 0.2)
+                                        : gpuWaitNs;
+              g_gpuFenceWaitInit = YES;
+            } else if (!presentHeldReal || (sw && sw.fgActive)) {
+              g_gpuSchedWaitEmaNs = g_gpuSchedWaitInit
+                                        ? (g_gpuSchedWaitEmaNs * 0.8 + gpuWaitNs * 0.2)
+                                        : gpuWaitNs;
+              g_gpuSchedWaitInit = YES;
+            }
           }
-        } else if (scaler) {
-          sw.spatialGpuSumNs += gpuNs;
-          if (++sw.spatialGpuCount == 120) {
-            PERF_LOG("window %u: MetalFX Spatial 120 frames (%lux%lu -> %lux%lu, %s), GPU avg %.2f ms",
-                     sw.windowId, (unsigned long)srcWidth, (unsigned long)srcHeight,
-                     (unsigned long)drawableWidth, (unsigned long)drawableHeight,
-                     sw.spatialDirectInput ? "direct" : "copy", sw.spatialGpuSumNs / 120.0 / 1e6);
-            sw.spatialGpuSumNs = 0;
-            sw.spatialGpuCount = 0;
+        }
+        if (gpuNs && sw) {
+          if (ranFrameGen) {
+            if (sw.fgActive)
+              sw.fgGpuEmaNs = sw.fgGpuEmaNs > 0.0 ? (sw.fgGpuEmaNs * 0.8 + (double)gpuNs * 0.2) : (double)gpuNs;
+            sw.fgGpuSumNs += gpuNs;
+            if (++sw.fgGpuCount == 120) {
+              PERF_LOG("window %u: MetalFX FrameGen 120 generated frames (%lux%lu -> %lux%lu%s), GPU avg %.2f ms",
+                       sw.windowId, (unsigned long)srcWidth, (unsigned long)srcHeight,
+                       (unsigned long)drawableWidth, (unsigned long)drawableHeight,
+                       scaler ? "+spatial" : "", sw.fgGpuSumNs / 120.0 / 1e6);
+              sw.fgGpuSumNs = 0;
+              sw.fgGpuCount = 0;
+            }
+          } else if (scaler) {
+            sw.spatialGpuSumNs += gpuNs;
+            if (++sw.spatialGpuCount == 120) {
+              PERF_LOG("window %u: MetalFX Spatial 120 frames (%lux%lu -> %lux%lu, %s), GPU avg %.2f ms",
+                       sw.windowId, (unsigned long)srcWidth, (unsigned long)srcHeight,
+                       (unsigned long)spatialOutWidth, (unsigned long)spatialOutHeight,
+                       sw.spatialDirectInput ? "direct" : "copy", sw.spatialGpuSumNs / 120.0 / 1e6);
+              sw.spatialGpuSumNs = 0;
+              sw.spatialGpuCount = 0;
+            }
           }
         }
       }
@@ -3250,6 +3370,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   o.pendingBuffer = nil;
   o.lastBuffer = nil;
   [o resetFrameGen];
+  reset_overlay_gpu_wait_emas();
   if (o.overlaySublayer.superlayer) [o.overlaySublayer removeFromSuperlayer];
   self.overlay = nil;
   self.directScanout = NO;
@@ -3451,7 +3572,8 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   for (WsdClient *c in g_clients) {
     if (!c.dead && c.pid == self.pid) { samePidAlive = YES; break; }
   }
-  if (!samePidAlive) wsd_mach_stash_purge_pid(self.pid);
+  if (g_clients.count == 0) wsd_mach_stash_purge_all();
+  else if (!samePidAlive) wsd_mach_stash_purge_pid(self.pid);
   for (WsdClient *c in g_clients) {
     if (c.windows.count > 0 && c.appIconImage) maybe_apply_app_icon(c);
   }
@@ -3748,7 +3870,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
 }
 
 - (void)attachSurface:(const struct wsd_buffer_attach_surface *)a {
-  mach_port_t port = wsd_mach_stash_pop(self.pid, a->mach_token, WSD_MACH_KIND_IOSURFACE);
+  mach_port_t port = wsd_mach_stash_pop(a->mach_token, WSD_MACH_KIND_IOSURFACE);
   MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
                       : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
                       : a->format == WSD_FMT_RGB10A2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatInvalid;
@@ -3987,7 +4109,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
   }
   case WSD_EVENT_IMPORT: {
     NEED(wsd_event_import);
-    mach_port_t port = wsd_mach_stash_pop(self.pid, m->mach_token, WSD_MACH_KIND_SHARED_EVENT);
+    mach_port_t port = wsd_mach_stash_pop(m->mach_token, WSD_MACH_KIND_SHARED_EVENT);
     if (!m->event_id || self.events[@(m->event_id)] || port == MACH_PORT_NULL) {
       wsd_mach_dealloc_send(port);
       [self error:type code:port == MACH_PORT_NULL ? -ENOENT : -EINVAL];
@@ -4791,15 +4913,31 @@ static int parse_frame_rate(const char *arg) {
   return (int)MIN(MAX(v, 0L), 240L);
 }
 
+/* --metalfx-output-cap F: >= 0.0 output scale cap (0 = full layer size); invalid values are ignored (0). */
+static double parse_metalfx_output_cap(const char *arg, double fallback) {
+  if (!arg || !*arg) return fallback;
+  char *end = NULL;
+  double v = strtod(arg, &end);
+  if (end == arg || *end || !isfinite(v) || v < 0.0 || v > 8.0) {
+    LOG("--metalfx-output-cap / WSD_METALFX_OUTPUT_SCALE \"%s\" is invalid, ignored", arg);
+    return fallback;
+  }
+  return v;
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
-    const char *dir = NULL, *render_percent = NULL, *frame_rate = NULL;
+    const char *dir = NULL, *render_percent = NULL, *frame_rate = NULL, *metalfx_output_cap = NULL;
     int spatial_cli = -1, framegen_cli = -1, voice_cli = -1, headless_cli = -1, lowlat_cli = -1;
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
       else if (!strcmp(argv[i], "--exit-on-disconnect")) g_exit_on_disconnect = YES;
       else if (!strcmp(argv[i], "--metalfx-spatial")) spatial_cli = 1;
       else if (!strcmp(argv[i], "--no-metalfx-spatial")) spatial_cli = 0;
+      else if (!strcmp(argv[i], "--metalfx-output-cap"))
+        metalfx_output_cap = i + 1 < argc && strncmp(argv[i + 1], "--", 2) ? argv[++i] : "(no value)";
+      else if (!strncmp(argv[i], "--metalfx-output-cap=", 21))
+        metalfx_output_cap = argv[i] + 21;
       else if (!strcmp(argv[i], "--metalfx-framegen")) framegen_cli = 1;
       else if (!strcmp(argv[i], "--no-metalfx-framegen")) framegen_cli = 0;
       else if (!strcmp(argv[i], "--voice-processing")) voice_cli = 1;
@@ -4814,7 +4952,7 @@ int main(int argc, char **argv) {
         render_percent = i + 1 < argc && strncmp(argv[i + 1], "--", 2) ? argv[++i] : "(no value)";
     }
     if (!dir) {
-      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--frame-rate N] [--low-latency] [--metalfx-spatial] [--metalfx-framegen] [--voice-processing] [--headless]\n");
+      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--frame-rate N] [--low-latency] [--metalfx-spatial] [--metalfx-output-cap F] [--metalfx-framegen] [--voice-processing] [--headless]\n");
       return 2;
     }
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -4840,14 +4978,21 @@ int main(int argc, char **argv) {
     const char *dsync_env = getenv("WSD_DISPLAY_SYNC");
     if (dsync_env && !strcmp(dsync_env, "0")) g_display_sync_disabled = YES;
     const char *fg_force_env = getenv("WSD_METALFX_FRAMEGEN_FORCE");
-    if (fg_force_env && *fg_force_env) g_frame_gen_force = strcmp(fg_force_env, "0") != 0;
-    const char *maxd_env = getenv("WSD_MAX_DRAWABLES");
-    if (maxd_env && *maxd_env) {
-      int md = atoi(maxd_env);
-      if (md == 2 || md == 3) g_overlay_max_drawables = (NSUInteger)md;
-    } else if (should_disable_display_sync() && !g_low_latency) {
-      g_overlay_max_drawables = 3;
+    if (fg_force_env && *fg_force_env && strcmp(fg_force_env, "0") != 0)
+      g_frame_gen_mode = WsdFrameGenModeForce;
+    const char *fg_mode_env = getenv("WSD_FRAMEGEN_MODE");
+    if (fg_mode_env && *fg_mode_env) {
+      if (!strcasecmp(fg_mode_env, "force")) g_frame_gen_mode = WsdFrameGenModeForce;
+      else if (!strcasecmp(fg_mode_env, "off")) g_frame_gen_mode = WsdFrameGenModeOff;
+      else if (!strcasecmp(fg_mode_env, "adaptive")) g_frame_gen_mode = WsdFrameGenModeAdaptive;
+      else LOG("WSD_FRAMEGEN_MODE \"%s\" is invalid, using default", fg_mode_env);
     }
+    g_frame_gen_force = (g_frame_gen_mode == WsdFrameGenModeForce);
+    const char *output_scale_env = getenv("WSD_METALFX_OUTPUT_SCALE");
+    if (output_scale_env && *output_scale_env)
+      g_metalfx_output_scale = parse_metalfx_output_cap(output_scale_env, g_metalfx_output_scale);
+    if (metalfx_output_cap)
+      g_metalfx_output_scale = parse_metalfx_output_cap(metalfx_output_cap, g_metalfx_output_scale);
     NSUserDefaults *preferences = NSUserDefaults.standardUserDefaults;
     double preferredFraction = [preferences doubleForKey:@"WsdRenderFraction"];
     g_render_fraction = !render_percent && isfinite(preferredFraction) &&
@@ -4875,22 +5020,35 @@ int main(int argc, char **argv) {
       if (want_spatial) {
         g_spatial_upscale = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
         LOG("MetalFX Spatial %s", g_spatial_upscale ? "enabled for upscaled presentation" : "unsupported; using linear presentation");
+        if (g_spatial_upscale && g_metalfx_output_scale > 0.0) {
+          LOG("MetalFX Spatial output scale cap: %.2fx", g_metalfx_output_scale);
+        }
       }
-      NSInteger maxHz = primary_screen_metrics().maximumFramesPerSecond;
       BOOL want_framegen = [preferences boolForKey:@"WsdMetalFXFrameGen"];
       const char *framegen_env = getenv("WSD_METALFX_FRAMEGEN");
-      if (framegen_cli < 0 && (!framegen_env || !*framegen_env) && (maxHz <= 60 || g_low_latency))
+      if (framegen_cli < 0 && (!framegen_env || !*framegen_env) && g_low_latency && !g_frame_gen_force)
         want_framegen = NO;
       if (framegen_env && *framegen_env) want_framegen = strcmp(framegen_env, "0") != 0;
       if (framegen_cli >= 0) want_framegen = framegen_cli != 0;
-      if ((g_low_latency || g_overlay_max_drawables == 2) && !g_frame_gen_force && maxHz <= 61)
-        want_framegen = NO;
       if (g_low_latency && !g_frame_gen_force && framegen_cli != 1) want_framegen = NO;
+      if (fg_mode_env && !strcasecmp(fg_mode_env, "force") && framegen_cli != 0 &&
+          (!framegen_env || strcmp(framegen_env, "0") != 0))
+        want_framegen = YES;
+      if (g_frame_gen_mode == WsdFrameGenModeOff) want_framegen = NO;
       if (want_framegen) {
         if (@available(macOS 26.0, *)) {
           g_frame_gen = g_dev && [MTLFXFrameInterpolatorDescriptor supportsDevice:g_dev];
         }
-        LOG("MetalFX FrameGen %s", g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU");
+        const char *modeName = g_frame_gen_mode == WsdFrameGenModeForce ? "force" : "adaptive";
+        LOG("MetalFX FrameGen %s (mode=%s)",
+            g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU",
+            modeName);
+      }
+      g_overlay_max_drawables = (g_frame_gen || (should_disable_display_sync() && !g_low_latency)) ? 3 : 2;
+      const char *maxd_env = getenv("WSD_MAX_DRAWABLES");
+      if (maxd_env && *maxd_env) {
+        int md = atoi(maxd_env);
+        if (md == 2 || md == 3) g_overlay_max_drawables = (NSUInteger)md;
       }
     }
     BOOL want_voice = [preferences boolForKey:@"WsdVoiceProcessing"];
