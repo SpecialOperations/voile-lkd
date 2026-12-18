@@ -2894,9 +2894,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     } else {
       if (!self.fgActive) {
         if (!longGap && realDtEmaNs > 0.0 && tick_ns >= self.fgCooldownUntilNs &&
-            realDtEmaNs >= 1.25 * refreshNs && realDtEmaNs <= 28000000.0 &&
-            g_gpuSchedWaitEmaNs < 0.22 * refreshNs &&
-            g_gpuFenceWaitEmaNs < 0.60 * realDtEmaNs) {
+            realDtEmaNs >= 1.25 * refreshNs && realDtEmaNs <= 50000000.0 &&
+            g_gpuSchedWaitEmaNs < 0.30 * refreshNs &&
+            g_gpuFenceWaitEmaNs < 0.65 * realDtEmaNs) {
           if (++self.fgSlowStreak >= 15) {
             self.fgActive = YES;
             self.fgSlowStreak = 0;
@@ -2913,10 +2913,10 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         [self disengageFrameGen];
       } else {
         BOOL nearRefresh = realDtEmaNs > 0.0 && realDtEmaNs < 1.12 * refreshNs;
-        BOOL queueSaturated = g_gpuSchedWaitEmaNs > 0.35 * refreshNs ||
-                              (realDtEmaNs > 0.0 && g_gpuFenceWaitEmaNs > 0.78 * realDtEmaNs);
-        BOOL execOverBudget = self.fgActive && self.fgGpuEmaNs > 0.45 * refreshNs;
-        BOOL tooSlow = realDtEmaNs > 31000000.0;
+        BOOL queueSaturated = g_gpuSchedWaitEmaNs > 0.45 * refreshNs ||
+                              (realDtEmaNs > 0.0 && g_gpuFenceWaitEmaNs > 0.80 * realDtEmaNs);
+        BOOL execOverBudget = self.fgActive && realDtEmaNs > 0.0 && self.fgGpuEmaNs > 0.70 * realDtEmaNs;
+        BOOL tooSlow = realDtEmaNs > 60000000.0;
         if (nearRefresh || queueSaturated || execOverBudget || tooSlow) {
           if (++self.fgDisengageStreak >= 12) {
             LOG("window %u: MetalFX FrameGen adaptive disengaged (dt=%.2f ms, swait=%.2f ms, fwait=%.2f ms, fgexec=%.2f ms)",
