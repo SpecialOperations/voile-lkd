@@ -336,7 +336,7 @@ static BOOL g_immediate_present_env_off;
 static BOOL g_present_immediate_env;
 static BOOL g_display_sync_disabled;
 static int g_frame_rate_cap = -1; /* -1 unset, 0 uncapped, >0 Hz cap */
-static NSUInteger g_overlay_max_drawables = 2;
+static NSUInteger g_overlay_max_drawables = 3;
 
 static BOOL should_disable_display_sync(void) {
   return g_frame_rate_cap == 0 || g_present_immediate_env || g_display_sync_disabled;
@@ -5071,11 +5071,20 @@ int main(int argc, char **argv) {
             g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU",
             modeName);
       }
-      g_overlay_max_drawables = (g_frame_gen || (should_disable_display_sync() && !g_low_latency)) ? 3 : 2;
+      /* Keep 3 drawables (maxInFlightDrawables == 2) by default: with 2 drawables,
+       * maxInFlightDrawables drops to 1 and macOS CoreAnimation's ~2-refresh presentation
+       * pipeline halves 120 Hz displays to 60 FPS and starves MetalFX FrameGen's held real frame. */
+      g_overlay_max_drawables = 3;
       const char *maxd_env = getenv("WSD_MAX_DRAWABLES");
       if (maxd_env && *maxd_env) {
         int md = atoi(maxd_env);
-        if (md == 2 || md == 3) g_overlay_max_drawables = (NSUInteger)md;
+        if (md == 2 || md == 3) {
+          if (md < 3 && g_frame_gen) {
+            LOG("ignoring WSD_MAX_DRAWABLES=%d because MetalFX FrameGen requires 3 drawables", md);
+          } else {
+            g_overlay_max_drawables = (NSUInteger)md;
+          }
+        }
       }
     }
     BOOL want_voice = [preferences boolForKey:@"WsdVoiceProcessing"];
