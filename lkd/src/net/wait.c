@@ -50,7 +50,10 @@ int net_obj_waitsrc(lkd_fdobj *o, uint32_t want, int *hfd, short *hev)
 
 uint32_t net_obj_revents(lkd_fdobj *o, uint32_t want, short hrev, int have_hrev)
 {
-    if (o->ops && o->ops->poll) return o->ops->poll(o, want | NET_POLL_ALWAYS);
+    if (o->ops) {
+        if (have_hrev && o->ops->poll_hrev) return o->ops->poll_hrev(o, want | NET_POLL_ALWAYS, hrev);
+        if (o->ops->poll) return o->ops->poll(o, want | NET_POLL_ALWAYS);
+    }
     if (o->host_fd < 0) return DEFAULT_POLLMASK;
     if (!have_hrev) {
         int hfd;
@@ -209,19 +212,34 @@ static unsigned nofile_limit(lkd_task *t)
     return v > (1u << 20) ? (1u << 20) : (unsigned)v;
 }
 
+#define POLL_STACK_MAX 64
+#define SELECT_STACK_FDS 256
+#define SELECT_STACK_WORDS ((SELECT_STACK_FDS / 64) + 1)
+
 /* do_sys_poll: returns the ready count, or -ERESTARTNOHAND when interrupted with nothing ready. */
 static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadline)
 {
     if (nfds > nofile_limit(t)) return -LX_EINVAL;
+    struct lx_pollfd spfd[POLL_STACK_MAX];
+    struct pent spe[POLL_STACK_MAX];
+    struct pollfd shp[POLL_STACK_MAX];
     struct lx_pollfd *pfd = NULL;
     struct pent *pe = NULL;
     struct pollfd *hp = NULL;
+    int on_heap = nfds > POLL_STACK_MAX;
     int64_t ret = 0;
     if (nfds) {
-        pfd = malloc(nfds * sizeof *pfd);
-        pe = calloc(nfds, sizeof *pe);
-        hp = malloc(nfds * sizeof *hp);
-        if (!pfd || !pe || !hp) { ret = -LX_ENOMEM; goto out; }
+        if (on_heap) {
+            pfd = malloc(nfds * sizeof *pfd);
+            pe = calloc(nfds, sizeof *pe);
+            hp = malloc(nfds * sizeof *hp);
+            if (!pfd || !pe || !hp) { ret = -LX_ENOMEM; goto out; }
+        } else {
+            pfd = spfd;
+            pe = spe;
+            hp = shp;
+            memset(pe, 0, nfds * sizeof *pe);
+        }
         if (lkd_user_read(ufds, pfd, nfds * sizeof *pfd) < 0) { ret = -LX_EFAULT; goto out; }
     }
     unsigned nh = 0;
@@ -251,7 +269,8 @@ static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadli
             if (!pe[i].o) r = LX_POLLNVAL;
             else {
                 short h = pe[i].widx >= 0 ? hp[pe[i].widx].revents : 0;
-                r = net_obj_revents(pe[i].o, pe[i].mask, h, pe[i].widx >= 0) & pe[i].mask;
+                int have_h = pe[i].widx >= 0 && hp[pe[i].widx].events != 0;
+                r = net_obj_revents(pe[i].o, pe[i].mask, h, have_h) & pe[i].mask;
             }
             pfd[i].revents = (int16_t)r;
             if (r) count++;
@@ -277,9 +296,11 @@ static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadli
     }
 out:
     if (pe) for (uint64_t i = 0; i < nfds; i++) if (pe[i].o) lkd_fdobj_put(pe[i].o);
-    free(pfd);
-    free(pe);
-    free(hp);
+    if (on_heap) {
+        free(pfd);
+        free(pe);
+        free(hp);
+    }
     return ret;
 }
 
@@ -364,12 +385,27 @@ static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64
     unsigned lim = nofile_limit(t);
     if ((unsigned)n > lim) n = (int)lim; /* max_fds clamp: Linux uses the fdtable size */
     size_t nb = FDS_BYTES((size_t)n);
-    uint64_t *in = calloc(1, nb + 8), *out = calloc(1, nb + 8), *ex = calloc(1, nb + 8);
-    uint64_t *rin = calloc(1, nb + 8), *rout = calloc(1, nb + 8), *rex = calloc(1, nb + 8);
-    struct pent *pe = calloc((size_t)n + 1, sizeof *pe);
-    struct pollfd *hp = calloc((size_t)n + 1, sizeof *hp);
+    uint64_t sin[SELECT_STACK_WORDS] = {0}, sout[SELECT_STACK_WORDS] = {0}, sex[SELECT_STACK_WORDS] = {0};
+    uint64_t srin[SELECT_STACK_WORDS] = {0}, srout[SELECT_STACK_WORDS] = {0}, srex[SELECT_STACK_WORDS] = {0};
+    struct pent spe[SELECT_STACK_FDS + 1];
+    struct pollfd shp[SELECT_STACK_FDS + 1];
+    int on_heap = n > SELECT_STACK_FDS;
+    uint64_t *in, *out, *ex, *rin, *rout, *rex;
+    struct pent *pe;
+    struct pollfd *hp;
     int64_t ret = 0;
-    if (!in || !out || !ex || !rin || !rout || !rex || !pe || !hp) { ret = -LX_ENOMEM; goto done; }
+    if (on_heap) {
+        in = calloc(1, nb + 8); out = calloc(1, nb + 8); ex = calloc(1, nb + 8);
+        rin = calloc(1, nb + 8); rout = calloc(1, nb + 8); rex = calloc(1, nb + 8);
+        pe = calloc((size_t)n + 1, sizeof *pe);
+        hp = calloc((size_t)n + 1, sizeof *hp);
+        if (!in || !out || !ex || !rin || !rout || !rex || !pe || !hp) { ret = -LX_ENOMEM; goto done; }
+    } else {
+        in = sin; out = sout; ex = sex; rin = srin; rout = srout; rex = srex;
+        pe = spe; hp = shp;
+        memset(pe, 0, ((size_t)n + 1) * sizeof *pe);
+        memset(hp, 0, ((size_t)n + 1) * sizeof *hp);
+    }
     if ((inp && lkd_user_read(inp, in, nb) < 0) || (outp && lkd_user_read(outp, out, nb) < 0) ||
         (exp && lkd_user_read(exp, ex, nb) < 0)) { ret = -LX_EFAULT; goto done; }
     unsigned nh = 0;
@@ -402,7 +438,8 @@ static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64
             uint64_t bit = 1ull << (fd % 64);
             int w = fd / 64;
             short h = pe[fd].widx >= 0 ? hp[pe[fd].widx].revents : 0;
-            uint32_t r = net_obj_revents(pe[fd].o, pe[fd].mask, h, pe[fd].widx >= 0);
+            int have_h = pe[fd].widx >= 0 && hp[pe[fd].widx].events != 0;
+            uint32_t r = net_obj_revents(pe[fd].o, pe[fd].mask, h, have_h);
             /* fs/select.c POLLIN_SET, POLLOUT_SET, POLLEX_SET */
             if ((in[w] & bit) && (r & (LX_POLLRDNORM | LX_POLLRDBAND | LX_POLLIN | LX_POLLHUP | LX_POLLERR))) { rin[w] |= bit; count++; }
             if ((out[w] & bit) && (r & (LX_POLLWRBAND | LX_POLLWRNORM | LX_POLLOUT | LX_POLLERR))) { rout[w] |= bit; count++; }
@@ -425,7 +462,7 @@ static int64_t do_select(lkd_task *t, int n, uint64_t inp, uint64_t outp, uint64
     }
 done:
     if (pe) for (int fd = 0; fd < n; fd++) if (pe[fd].o) lkd_fdobj_put(pe[fd].o);
-    free(in); free(out); free(ex); free(rin); free(rout); free(rex); free(pe); free(hp);
+    if (on_heap) { free(in); free(out); free(ex); free(rin); free(rout); free(rex); free(pe); free(hp); }
     return ret;
 }
 

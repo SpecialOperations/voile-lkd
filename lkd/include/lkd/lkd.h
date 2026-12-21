@@ -65,10 +65,12 @@ struct lkd_exec_image;
 
 typedef struct lx_user_regs lkd_regs; /* struct user_regs_struct: 27 words, order of ptrace GETREGS */
 
-/* x86-64 syscall request: rax number, rdi rsi rdx r10 r8 r9 arguments. RCX/R11 are the engine's. */
+/* x86-64 syscall request: rax number, rdi rsi rdx r10 r8 r9 arguments, optional post-syscall rip
+ * (0 falls back to ops->get_regs). RCX/R11 are the engine's. */
 typedef struct lkd_sysreq {
     uint64_t nr;
     uint64_t a[6];
+    uint64_t rip;
 } lkd_sysreq;
 
 typedef enum lkd_disp {
@@ -356,6 +358,9 @@ void lkd_trace_enable(int on);
 
 /* Number of times syscall nr hit the unimplemented path (-ENOSYS) since init. ANY, lock-free. */
 uint64_t lkd_enosys_count(unsigned nr);
+
+/* Current live VMA count in this host process's guest address space (0 when none). ANY, lock-free. */
+uint64_t lkd_mm_vma_count(void);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,7 @@
 #define LX_SCM_MAX_FD 253
 #define HOST_MAX_FDS 254                  /* MESURE: 255 descriptors in one message give EINVAL */
 #define HOST_CTL_BYTES (CMSG_SPACE(HOST_MAX_FDS * sizeof(int)) + 256)
+#define IOV_STACK_MAX 16
 
 static int nonblocking(lkd_fdobj *o) { return (atomic_load(&o->status_flags) & LX_O_NONBLOCK) != 0; }
 static int is_stream(const struct net_sock *sk) { return sk->type == LX_SOCK_STREAM || sk->type == LX_SOCK_SEQPACKET; }
@@ -43,26 +44,42 @@ static void sigpipe(lkd_task *t)
 }
 
 /* Build host iovecs for guest iovecs after validating every range. */
-static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iovec **out, uint64_t *total)
+static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write,
+                         struct iovec *stack_hiov, struct iovec **out, uint64_t *total)
 {
     if (n > LX_UIO_MAXIOV) return -LX_EMSGSIZE;
     *total = 0;
     *out = NULL;
     if (!n) return 0;
-    struct lx_iovec *liov = malloc(n * sizeof *liov);
-    struct iovec *hiov = malloc(n * sizeof *hiov);
-    if (!liov || !hiov) { free(liov); free(hiov); return -LX_ENOMEM; }
-    if (lkd_user_read(iov_gva, liov, n * sizeof *liov) < 0) { free(liov); free(hiov); return -LX_EFAULT; }
+    struct lx_iovec stack_liov[IOV_STACK_MAX];
+    struct lx_iovec *liov = n <= IOV_STACK_MAX ? stack_liov : malloc(n * sizeof *liov);
+    struct iovec *hiov = n <= IOV_STACK_MAX ? stack_hiov : malloc(n * sizeof *hiov);
+    if (!liov || !hiov) {
+        if (liov && liov != stack_liov) free(liov);
+        if (hiov && hiov != stack_hiov) free(hiov);
+        return -LX_ENOMEM;
+    }
+    if (lkd_user_read(iov_gva, liov, n * sizeof *liov) < 0) {
+        if (liov != stack_liov) free(liov);
+        if (hiov != stack_hiov) free(hiov);
+        return -LX_EFAULT;
+    }
     for (uint64_t i = 0; i < n; i++) {
-        if ((int64_t)liov[i].iov_len < 0) { free(liov); free(hiov); return -LX_EINVAL; }
+        if ((int64_t)liov[i].iov_len < 0) {
+            if (liov != stack_liov) free(liov);
+            if (hiov != stack_hiov) free(hiov);
+            return -LX_EINVAL;
+        }
         if (liov[i].iov_len && lkd_mm_check_range(liov[i].iov_base, liov[i].iov_len, for_write) < 0) {
-            free(liov); free(hiov); return -LX_EFAULT;
+            if (liov != stack_liov) free(liov);
+            if (hiov != stack_hiov) free(hiov);
+            return -LX_EFAULT;
         }
         hiov[i].iov_base = liov[i].iov_len ? lkd_g2h(liov[i].iov_base) : NULL;
         hiov[i].iov_len = liov[i].iov_len;
         *total += liov[i].iov_len;
     }
-    free(liov);
+    if (liov != stack_liov) free(liov);
     *out = hiov;
     return 0;
 }
@@ -401,9 +418,10 @@ static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
     lkd_fdobj *o = net_sock_get(t, fd, &e);
     if (!o) return e;
     struct net_sock *sk = o->priv;
+    struct iovec stack_iov[IOV_STACK_MAX];
     struct iovec *iov = NULL;
     uint64_t total = 0;
-    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 0, &iov, &total);
+    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 0, stack_iov, &iov, &total);
     if (r < 0) { lkd_fdobj_put(o); return r; }
     struct net_haddr ha;
     struct net_haddr *to = NULL;
@@ -426,7 +444,7 @@ static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
     free(hctl);
 out:
     net_haddr_done(&ha);
-    free(iov);
+    if (iov && iov != stack_iov) free(iov);
     lkd_fdobj_put(o);
     return r;
 }
@@ -555,16 +573,19 @@ static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int 
         lkd_fdobj_put(o);
         return r;
     }
+    struct iovec stack_iov[IOV_STACK_MAX];
     struct iovec *iov = NULL;
     uint64_t total = 0;
-    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 1, &iov, &total);
+    int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 1, stack_iov, &iov, &total);
     if (r < 0) { lkd_fdobj_put(o); return r; }
-    if (mh.msg_namelen < 0) { free(iov); lkd_fdobj_put(o); return -LX_EINVAL; }
+    if (mh.msg_namelen < 0) { if (iov && iov != stack_iov) free(iov); lkd_fdobj_put(o); return -LX_EINVAL; }
+    uint8_t hctl_s[HOST_CTL_BYTES];
     struct rcvout out;
     memset(&out, 0, sizeof out);
-    out.ctl = calloc(1, HOST_CTL_BYTES);
-    out.ctllen = HOST_CTL_BYTES;
-    if (!out.ctl) { free(iov); lkd_fdobj_put(o); return -LX_ENOMEM; }
+    if (((struct net_sock *)o->priv)->domain == LX_AF_UNIX) {
+        out.ctl = hctl_s;
+        out.ctllen = HOST_CTL_BYTES;
+    }
     r = recv_core(t, o, iov, (int)mh.msg_iovlen, total, flags | nonblock_extra, &out);
     if (r >= 0) {
         int ctrunc = 0;
@@ -587,8 +608,7 @@ static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int 
             r = -LX_EFAULT;
     }
 out:
-    free(out.ctl);
-    free(iov);
+    if (iov && iov != stack_iov) free(iov);
     lkd_fdobj_put(o);
     return r;
 }

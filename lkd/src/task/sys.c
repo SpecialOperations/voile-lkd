@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "famsvc.h"
@@ -367,7 +368,38 @@ LKD_SYSCALL(sched_setaffinity)
     return r;
 }
 
-LKD_SYSCALL(sched_yield) { sched_yield(); return 0; }
+static _Thread_local int64_t tl_yield_last_ns;
+static _Thread_local unsigned tl_yield_streak;
+
+LKD_SYSCALL(sched_yield)
+{
+    int64_t now = lkd_host_mono_ns();
+    int64_t dt = now - tl_yield_last_ns;
+    tl_yield_last_ns = now;
+    if (dt >= 0 && dt < 5000LL) {
+        if (tl_yield_streak < 64u) tl_yield_streak++;
+        if (tl_yield_streak <= 4u) {
+            for (int i = 0; i < 16; i++) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("pause" ::: "memory");
+#endif
+            }
+            return 0;
+        }
+        if (tl_yield_streak >= 64u) {
+            struct timespec ts = { 0, 50000L };
+            (void)nanosleep(&ts, NULL);
+            tl_yield_last_ns = lkd_host_mono_ns();
+            return 0;
+        }
+    } else {
+        tl_yield_streak = 0;
+    }
+    sched_yield();
+    return 0;
+}
 
 static int valid_policy(int pol)
 {
@@ -866,8 +898,9 @@ LKD_SYSCALL(prctl)
     case LX_PR_GET_NAME:
         return lkd_user_write(a2, t->comm, LKD_COMM_LEN) ? -LX_EFAULT : 0;
     case LX_PR_GET_SECCOMP:
+        return lkd_seccomp_prctl_get(t);
     case LX_PR_SET_SECCOMP:
-        return -LX_EINVAL; /* modeled kernel: CONFIG_SECCOMP off (no syscall filter can be enforced) */
+        return lkd_seccomp_prctl_set(t, a2, a3);
     case LX_PR_CAPBSET_READ:
         if (a2 > CAP_LAST_CAP) return -LX_EINVAL;
         return (p->cred.cap_bset >> a2) & 1;

@@ -41,7 +41,7 @@ struct Loader {
   std::string Err;
 
   int64_t Sys(uint64_t Nr, uint64_t A0 = 0, uint64_t A1 = 0, uint64_t A2 = 0, uint64_t A3 = 0, uint64_t A4 = 0, uint64_t A5 = 0) {
-    lkd_sysreq Rq {Nr, {A0, A1, A2, A3, A4, A5}};
+    lkd_sysreq Rq {Nr, {A0, A1, A2, A3, A4, A5}, 0};
     return lkd_dispatch(T, &Rq);
   }
 

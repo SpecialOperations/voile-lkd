@@ -715,6 +715,7 @@ struct lx_iovec { uint64_t iov_base; uint64_t iov_len; };
 struct lx_futex_waitv { uint64_t val; uint64_t uaddr; uint32_t flags; uint32_t _reserved; };
 struct lx_cap_header { uint32_t version; int32_t pid; };
 struct lx_cap_data { uint32_t effective, permitted, inheritable; };
+#define LX_CAP_SYS_ADMIN 21
 
 #define LX_CLOCK_REALTIME 0
 #define LX_CLOCK_MONOTONIC 1

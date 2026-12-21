@@ -204,8 +204,8 @@ LT_TEST(status_fields)
     LT_STREQ(fline(s, "voluntary_ctxt_switches"), "\t42");
     LT_STREQ(fline(s, "nonvoluntary_ctxt_switches"), "\t7");
     LT_CHECK(strstr(fline(s, "SigQ"), "/") != NULL);
-    LT_CHECK(field(s, "Seccomp") == NULL);                      /* no CONFIG_SECCOMP in the modeled kernel */
-    LT_CHECK(field(s, "Seccomp_filters") == NULL);
+    LT_STREQ(fline(s, "Seccomp"), "\t0");
+    LT_STREQ(fline(s, "Seccomp_filters"), "\t0");
     LT_STREQ(fline(s, "Kthread"), "\t0");
     free(s);
     /* the thread view: Pid is the tid, Tgid stays the process */
@@ -490,8 +490,8 @@ LT_TEST(status_golden_keys)
         if (pos < gi) order_ok = 0;
         gi = pos;
     }
-    LT_EQ(missing, 2);
-    LT_CHECK(seen_missing[0] && seen_missing[1]);
+    LT_EQ(missing, 0);
+    (void)seen_missing;
     LT_CHECK(order_ok);
     /* widths: "VmRSS:\t     3708 kB" is the recorded shape; ours has the same length for a value < 1e8 kB */
     static const char *const golden_vm = "VmRSS:\t    3708 kB";

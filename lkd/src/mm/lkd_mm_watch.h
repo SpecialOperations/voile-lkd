@@ -28,6 +28,9 @@ int lkd_mm_code_write_fault(uint64_t gva);
 /* Is the host page of gva watched? (tests, diagnostics) */
 int lkd_mm_code_watched(uint64_t gva);
 
+/* Mark the host page of gva as holding byte-validated translations (CodeValidation fallback). */
+void lkd_mm_note_validated(uint64_t gva);
+
 /* Guarded host pages (src/mm/mm.c mm_page_guarded, watch.c): a host page of a file mapping whose guest sub-pages are
  * not all accessible is PROT_NONE on the host. A fault at guest address gva (a store when write) in a guarded page:
  *   0   the page is not guarded: not this module's fault;

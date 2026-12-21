@@ -570,6 +570,274 @@ LT_TEST(reused_inode_names_the_new_object)
     for (int i = 0; i < n; i++) SC(T, close, (uint64_t)made[i]);
 }
 
+
+LT_TEST(fast_path_event_set_reset_wait_uncontended)
+{
+    int man = create_event(1, 0), aut = create_event(0, 0);
+    LT_CHECK(man >= 0 && aut >= 0);
+    uint32_t prev = 99, m = 0, s = 0, idx = 99;
+    /* fast EVENT_RESET on already-reset event returns prev=0 */
+    LT_EQ(op1(aut, EVENT_RESET, 0, &prev), 0);
+    LT_EQ(prev, 0);
+    /* fast EVENT_SET -> prev=0, second set -> prev=1 */
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    LT_EQ(prev, 0);
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    LT_EQ(prev, 1);
+    /* fast WAIT_ANY(1) consumes auto-reset event */
+    LT_EQ(wait_any(&aut, 1, 1, &idx), 0);
+    LT_EQ(idx, 0);
+    LT_EQ(read2(aut, EVENT_READ, &m, &s), 0);
+    LT_EQ(s, 0);
+    LT_ERRNO(wait_any(&aut, 1, 1, &idx), LX_ETIMEDOUT);
+    /* manual-reset stays signaled across multiple fast WAIT_ANY(1) calls until EVENT_RESET */
+    LT_EQ(op1(man, EVENT_SET, 0, &prev), 0);
+    LT_EQ(prev, 0);
+    for (int i = 0; i < 8; i++) {
+        idx = 77;
+        LT_EQ(wait_any(&man, 1, 1, &idx), 0);
+        LT_EQ(idx, 0);
+    }
+    LT_EQ(op1(man, EVENT_RESET, 0, &prev), 0);
+    LT_EQ(prev, 1);
+    LT_ERRNO(wait_any(&man, 1, 1, &idx), LX_ETIMEDOUT);
+    SC(T, close, (uint64_t)man);
+    SC(T, close, (uint64_t)aut);
+}
+
+struct shard_arg {
+    lkd_task *t;
+    int fds[8];
+    int k;
+    _Atomic int fails;
+};
+static void *shard_worker(void *arg)
+{
+    struct shard_arg *a = arg;
+    lkd_set_current(a->t);
+    for (int iter = 0; iter < 500; iter++) {
+        int fd = a->fds[iter & 7];
+        uint32_t *buf = area(a->k);
+        buf[0] = 0;
+        if (io(a->t, fd, EVENT_SET, buf) != 0) atomic_fetch_add(&a->fails, 1);
+        uint32_t idx = 99;
+        int64_t r = wait_as(a->t, a->k, 0, &fd, 1, 0, 1, 0, &idx);
+        if (r != 0 && r != -LX_ETIMEDOUT) atomic_fetch_add(&a->fails, 1);
+        buf[0] = 0;
+        if (io(a->t, fd, EVENT_RESET, buf) != 0) atomic_fetch_add(&a->fails, 1);
+    }
+    return NULL;
+}
+
+LT_TEST(sharded_parallel_events_stress)
+{
+    struct shard_arg args[8];
+    int fds[64];
+    for (int i = 0; i < 64; i++) { fds[i] = create_event(0, 0); LT_CHECK(fds[i] >= 0); }
+    pthread_t th[8];
+    for (int w = 0; w < 8; w++) {
+        memset(&args[w], 0, sizeof args[w]);
+        args[w].t = fake_make_thread(T);
+        args[w].k = w + 1;
+        for (int j = 0; j < 8; j++) args[w].fds[j] = fds[w * 8 + j];
+        LT_EQ(pthread_create(&th[w], NULL, shard_worker, &args[w]), 0);
+    }
+    for (int w = 0; w < 8; w++) {
+        pthread_join(th[w], NULL);
+        LT_EQ(atomic_load(&args[w].fails), 0);
+    }
+    for (int i = 0; i < 64; i++) SC(T, close, (uint64_t)fds[i]);
+}
+
+struct race_arg {
+    lkd_task *t;
+    int ev[4];
+    int k;
+    _Atomic int stop;
+};
+static void *race_setter(void *arg)
+{
+    struct race_arg *a = arg;
+    lkd_set_current(a->t);
+    while (!atomic_load(&a->stop)) {
+        for (int i = 0; i < 4; i++) {
+            uint32_t *buf = area(a->k);
+            buf[0] = 0;
+            io(a->t, a->ev[i], EVENT_SET, buf);
+        }
+    }
+    return NULL;
+}
+
+LT_TEST(fast_path_vs_wait_all_race)
+{
+    int ev[4];
+    for (int i = 0; i < 4; i++) { ev[i] = create_event(0, 0); LT_CHECK(ev[i] >= 0); }
+    struct race_arg arg = { .t = fake_make_thread(T), .ev = { ev[0], ev[1], ev[2], ev[3] }, .k = 9 };
+    pthread_t th;
+    LT_EQ(pthread_create(&th, NULL, race_setter, &arg), 0);
+    for (int round = 0; round < 50; round++) {
+        uint32_t idx = 99;
+        LT_EQ(wait_as(T, 0, 1, ev, 4, 2000000000ll, 1, 0, &idx), 0);
+        LT_EQ(idx, 0);
+    }
+    atomic_store(&arg.stop, 1);
+    pthread_join(th, NULL);
+    for (int i = 0; i < 4; i++) SC(T, close, (uint64_t)ev[i]);
+}
+
+struct dup_race_arg {
+    lkd_task *t;
+    int ev;
+    int k;
+    _Atomic int stop;
+};
+static void *dup_wait_worker(void *arg)
+{
+    struct dup_race_arg *a = arg;
+    lkd_set_current(a->t);
+    int dup2[2] = { a->ev, a->ev };
+    while (!atomic_load(&a->stop)) {
+        uint32_t idx = 99;
+        wait_as(a->t, a->k, 0, dup2, 2, 0, 1, 0, &idx);
+        wait_as(a->t, a->k, 0, &a->ev, 1, 0, 1, a->ev, &idx);
+    }
+    return NULL;
+}
+
+LT_TEST(dup_fd_wait_any_vs_event_set_race)
+{
+    int ev = create_event(1, 0);
+    LT_CHECK(ev >= 0);
+    struct dup_race_arg arg = { .t = fake_make_thread(T), .ev = ev, .k = 10 };
+    pthread_t th;
+    LT_EQ(pthread_create(&th, NULL, dup_wait_worker, &arg), 0);
+    for (int round = 0; round < 1500; round++) {
+        uint32_t prev = 0, man = 0, sig = 0;
+        LT_EQ(op1(ev, EVENT_RESET, 0, &prev), 0);
+        LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+        LT_EQ(read2(ev, EVENT_READ, &man, &sig), 0);
+        LT_EQ(sig, 1);
+    }
+    atomic_store(&arg.stop, 1);
+    pthread_join(th, NULL);
+
+    /* Queued blocking WAIT_ANY with duplicate object fds and alert == obj wakes cleanly on EVENT_SET. */
+    int aut = create_event(0, 0);
+    LT_CHECK(aut >= 0);
+    int dup2[2] = { aut, aut };
+    struct w w;
+    w_start(&w, 1, 0, dup2, 2, 1, -1);
+    uint32_t prev = 99;
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    w_join(&w);
+    LT_EQ(w.ret, 0);
+    LT_EQ(w.index, 0);
+
+    struct w wa;
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 2; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = aut;
+    wa.fds[0] = aut;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 0);
+
+    /* Subsequent uncontended fast-path SET/WAIT/RESET works without stuck EV_SLOW_LOCK or nwait. */
+    uint32_t idx = 99, man = 0, sig = 0;
+    LT_EQ(op1(aut, EVENT_SET, 0, &prev), 0);
+    LT_EQ(prev, 0);
+    LT_EQ(wait_any(&aut, 1, 1, &idx), 0);
+    LT_EQ(idx, 0);
+    LT_EQ(read2(aut, EVENT_READ, &man, &sig), 0);
+    LT_EQ(sig, 0);
+
+    SC(T, close, (uint64_t)aut);
+    SC(T, close, (uint64_t)ev);
+}
+
+LT_TEST(single_with_alert_and_dead_waiter_reap)
+{
+    int ev = create_event(0, 0), alert = create_event(0, 0);
+    LT_CHECK(ev >= 0 && alert >= 0);
+    uint32_t prev = 99, idx = 99;
+
+    /* Single object + alert != 0: pre-signaled object wakes via lock-free path with index 0. */
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    LT_EQ(wait_as(T, 0, 0, &ev, 1, 0, 1, alert, &idx), 0);
+    LT_EQ(idx, 0);
+
+    /* Single object + alert != 0: blocking wait woken by alert returns index == 1. */
+    struct w wa;
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 1; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = alert;
+    wa.fds[0] = ev;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(alert, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 1);
+
+    /* Single object + alert != 0: blocking wait woken by object returns index == 0. */
+    memset(&wa, 0, sizeof wa);
+    wa.t = fake_make_thread(T);
+    wa.k = 1; wa.all = 0; wa.n = 1; wa.owner = 1; wa.rel = -1; wa.alert = alert;
+    wa.fds[0] = ev;
+    pthread_create(&wa.th, NULL, w_main, &wa);
+    while (!atomic_load(&wa.started)) usleep(100);
+    usleep(30000);
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    w_join(&wa);
+    LT_EQ(wa.ret, 0);
+    LT_EQ(wa.index, 0);
+
+    /* Cross-process dead waiters (multi-object and 0-object) are reaped cleanly before EVENT_SET consumes ev. */
+    int rfd[2];
+    LT_EQ(pipe(rfd), 0);
+    fflush(NULL);
+    pid_t c = lkd_fork_host(T, 0);
+    if (c == 0) {
+        alarm(20);
+        close(rfd[0]);
+        struct w zw;
+        w_start(&zw, 3, 0, &ev, 0, 1, -1);
+        char ready = 1;
+        if (write(rfd[1], &ready, 1) != 1) _exit(1);
+        close(rfd[1]);
+        uint32_t cidx = 0;
+        wait_as(T, 2, 0, &ev, 1, -1, 1, alert, &cidx);
+        _exit(0);
+    }
+    LT_CHECK(c > 0);
+    close(rfd[1]);
+    char ready = 0;
+    LT_EQ(read(rfd[0], &ready, 1), 1);
+    close(rfd[0]);
+    usleep(40000);
+    kill(c, SIGKILL);
+    int st = 0;
+    LT_EQ(waitpid(c, &st, 0), c);
+    LT_EQ(op1(ev, EVENT_SET, 0, &prev), 0);
+    uint32_t m = 0, s = 0;
+    LT_EQ(read2(ev, EVENT_READ, &m, &s), 0);
+    LT_EQ(s, 1);
+    /* Surviving NT_EVENT must resume lock-free uncontended WAIT_ANY/SET cleanly after dead-waiter reap. */
+    LT_EQ(wait_any(&ev, 1, 1, &idx), 0);
+    LT_EQ(idx, 0);
+    LT_EQ(read2(ev, EVENT_READ, &m, &s), 0);
+    LT_EQ(s, 0);
+
+    SC(T, close, (uint64_t)ev);
+    SC(T, close, (uint64_t)alert);
+}
+
 int main(void)
 {
     procfs_fixture();
@@ -586,5 +854,10 @@ int main(void)
     LT_RUN(anchors_and_slot_reuse);
     LT_RUN(group_exit_releases);
     LT_RUN(reused_inode_names_the_new_object);
+    LT_RUN(fast_path_event_set_reset_wait_uncontended);
+    LT_RUN(sharded_parallel_events_stress);
+    LT_RUN(fast_path_vs_wait_all_race);
+    LT_RUN(dup_fd_wait_any_vs_event_set_race);
+    LT_RUN(single_with_alert_and_dead_waiter_reap);
     return lt_finish();
 }

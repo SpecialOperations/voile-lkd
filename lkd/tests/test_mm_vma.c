@@ -130,11 +130,35 @@ LT_TEST(entry_is_small)
     LT_CHECK(sizeof(mm_vma) <= 128);
 }
 
+
+LT_TEST(vma_gen_bumps_on_mutations)
+{
+    vtree t;
+    vt_init(&t, 0x1000);
+    _Atomic uint64_t gen = 0;
+    t.vma_gen = &gen;
+    mm_vma *a = mk(0x10000, 0x12000), *b = mk(0x20000, 0x30000);
+    vt_insert(&t, a);
+    LT_EQ(atomic_load(&gen), 2);
+    vt_insert(&t, b);
+    LT_EQ(atomic_load(&gen), 4);
+    vt_set_end(&t, a, 0x11000);
+    LT_EQ(atomic_load(&gen), 6);
+    vt_set_start(&t, b, 0x1f000);
+    LT_EQ(atomic_load(&gen), 8);
+    vt_remove(&t, a);
+    LT_EQ(atomic_load(&gen), 10);
+    vt_remove(&t, b);
+    LT_EQ(atomic_load(&gen), 12);
+    free(a); free(b);
+}
+
 int main(void)
 {
     LT_RUN(lookup_semantics);
     LT_RUN(gap_search_topdown_and_bottomup);
     LT_RUN(random_against_reference);
     LT_RUN(entry_is_small);
+    LT_RUN(vma_gen_bumps_on_mutations);
     return lt_finish();
 }

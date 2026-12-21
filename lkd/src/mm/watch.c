@@ -33,7 +33,14 @@
 #include "mm_priv.h"
 #include "lkd_mm_watch.h"
 
+#define WBITS_L1_WORDS 2048u
+
 static _Atomic uint64_t *wbits;
+static _Atomic uint64_t wbits_l1[WBITS_L1_WORDS];
+static _Atomic uint64_t g_watched_pages;
+static _Atomic uintptr_t vbits_addr;
+static _Atomic uint64_t vbits_l1[WBITS_L1_WORDS];
+static _Atomic uint64_t g_validated_pages;
 static uint64_t wbits_bytes;
 static pthread_mutex_t wlk;
 static int wlk_ready;
@@ -65,7 +72,7 @@ static void *bitmap_map(void *at)
                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
 }
 
-/* Called once the window exists (window.c). */
+/* Called once the window exists (window.c). vbits is allocated lazily on first lkd_mm_note_validated(). */
 int mm_watch_init(void)
 {
     if (!wlk_ready) wlk_init();
@@ -78,78 +85,193 @@ int mm_watch_init(void)
     return 0;
 }
 
+static _Atomic uint64_t *vbits_get(void)
+{
+    return (_Atomic uint64_t *)atomic_load_explicit(&vbits_addr, memory_order_acquire);
+}
+
+static _Atomic uint64_t *vbits_ensure(void)
+{
+    _Atomic uint64_t *vp = vbits_get();
+    if (vp) return vp;
+    if (!wbits_bytes) return NULL;
+    void *m = bitmap_map(NULL);
+    if (m == MAP_FAILED) return NULL;
+    uintptr_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&vbits_addr, &expected, (uintptr_t)m,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        munmap(m, wbits_bytes);
+        return (_Atomic uint64_t *)expected;
+    }
+    return (_Atomic uint64_t *)m;
+}
+
 static int in_window(uint64_t g) { return mm_win.reserved && g >= mm_win.g_lo && g < mm_win.g_hi; }
 static uint64_t idx(uint64_t g) { return (g - mm_win.g_lo) / mm_hps; }
 
 int mm_watched(uint64_t p)
 {
     if (!wbits || !in_window(p)) return 0;
+    if (!atomic_load_explicit(&g_watched_pages, memory_order_acquire)) return 0;
     uint64_t i = idx(p);
+    uint64_t l2_pg = i / (mm_hps * 8);
+    uint64_t l1_w = l2_pg >> 6;
+    if (l1_w < WBITS_L1_WORDS &&
+        !(atomic_load_explicit(&wbits_l1[l1_w], memory_order_acquire) & (1ull << (l2_pg & 63))))
+        return 0;
     return (atomic_load_explicit(&wbits[i >> 6], memory_order_acquire) >> (i & 63)) & 1;
 }
 
 static int set_bit(uint64_t p)
 {
     uint64_t i = idx(p), m = 1ull << (i & 63);
-    return (atomic_fetch_or(&wbits[i >> 6], m) & m) != 0;
+    uint64_t l2_pg = i / (mm_hps * 8);
+    uint64_t l1_w = l2_pg >> 6;
+    uint64_t l1_m = 1ull << (l2_pg & 63);
+    if (l1_w < WBITS_L1_WORDS && !(atomic_load_explicit(&wbits_l1[l1_w], memory_order_relaxed) & l1_m))
+        atomic_fetch_or_explicit(&wbits_l1[l1_w], l1_m, memory_order_release);
+    atomic_fetch_add_explicit(&g_watched_pages, 1, memory_order_seq_cst);
+    uint64_t old = atomic_fetch_or_explicit(&wbits[i >> 6], m, memory_order_seq_cst);
+    if (old & m) {
+        atomic_fetch_sub_explicit(&g_watched_pages, 1, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
 }
 
 int mm_unwatch_bit(uint64_t p)
 {
-    if (!wbits || !in_window(p)) return 0;
+    if (!mm_watched(p)) return 0;
     uint64_t i = idx(p), m = 1ull << (i & 63);
-    return (atomic_fetch_and(&wbits[i >> 6], ~m) & m) != 0;
+    uint64_t old = atomic_fetch_and_explicit(&wbits[i >> 6], ~m, memory_order_acq_rel);
+    if (old & m) {
+        atomic_fetch_sub_explicit(&g_watched_pages, 1, memory_order_release);
+        return 1;
+    }
+    return 0;
 }
 
-/* Clear the watch of host pages [p, q), any size: whole bitmap pages (16 KiB of bitmap = 2 GiB of guest
- * space) are replaced by fresh zero memory, the edges are cleared word by word without touching words
- * that are already zero (an untouched bitmap page stays unallocated). */
-void mm_unwatch_range(uint64_t p, uint64_t q)
+static void wbits_clear_range(uint64_t p, uint64_t q)
 {
     if (!wbits || p >= q) return;
-    if (p < mm_win.g_lo) p = mm_win.g_lo;
-    if (q > mm_win.g_hi) q = mm_win.g_hi;
-    if (p >= q) return;
+    if (!atomic_load_explicit(&g_watched_pages, memory_order_acquire)) return;
     uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
     const uint64_t bpp = mm_hps * 8; /* bits per bitmap page */
     while (i < n) {
+        uint64_t l2_pg = i / bpp;
+        uint64_t l1_w = l2_pg >> 6;
+        uint64_t l1_m = 1ull << (l2_pg & 63);
+        if (l1_w < WBITS_L1_WORDS &&
+            !(atomic_load_explicit(&wbits_l1[l1_w], memory_order_acquire) & l1_m)) {
+            uint64_t next = (l2_pg + 1) * bpp;
+            i = next < n ? next : n;
+            continue;
+        }
         if ((i & (bpp - 1)) == 0 && n - i >= bpp) {
-            uint64_t k = (n - i) / bpp * bpp;
-            mmap((char *)wbits + i / 8, k / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
-            i += k;
+            uint64_t w0 = i >> 6, nw = bpp / 64, cleared = 0;
+            for (uint64_t j = 0; j < nw; j++) {
+                uint64_t v = atomic_load_explicit(&wbits[w0 + j], memory_order_relaxed);
+                if (v) cleared += (uint64_t)__builtin_popcountll(v);
+            }
+            mmap((char *)wbits + i / 8, mm_hps, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            if (l1_w < WBITS_L1_WORDS)
+                atomic_fetch_and_explicit(&wbits_l1[l1_w], ~l1_m, memory_order_release);
+            if (cleared) atomic_fetch_sub_explicit(&g_watched_pages, cleared, memory_order_release);
+            i += bpp;
             continue;
         }
         if ((i & 63) == 0 && n - i >= 64) {
-            if (atomic_load(&wbits[i >> 6])) atomic_store(&wbits[i >> 6], 0);
+            uint64_t v = atomic_load_explicit(&wbits[i >> 6], memory_order_relaxed);
+            if (v) {
+                uint64_t old = atomic_exchange_explicit(&wbits[i >> 6], 0, memory_order_acq_rel);
+                if (old)
+                    atomic_fetch_sub_explicit(&g_watched_pages, (uint64_t)__builtin_popcountll(old),
+                                              memory_order_release);
+            }
             i += 64;
             continue;
         }
         uint64_t m = 1ull << (i & 63);
-        if (atomic_load(&wbits[i >> 6]) & m) atomic_fetch_and(&wbits[i >> 6], ~m);
+        if (atomic_load_explicit(&wbits[i >> 6], memory_order_relaxed) & m) {
+            uint64_t old = atomic_fetch_and_explicit(&wbits[i >> 6], ~m, memory_order_acq_rel);
+            if (old & m) atomic_fetch_sub_explicit(&g_watched_pages, 1, memory_order_release);
+        }
         i++;
     }
 }
 
-/* First watched host page in [p, q), or q. Zero words are skipped 64 pages at a time. */
-uint64_t mm_next_watched(uint64_t p, uint64_t q)
+static uint64_t bitmap_next_set_l1(_Atomic uint64_t *bits, const _Atomic uint64_t *l1,
+                                   const _Atomic uint64_t *count, uint64_t p, uint64_t q)
 {
-    if (!wbits || p >= q) return q;
+    uint64_t ret_q = q;
+    if (!bits || !mm_win.reserved || p >= q) return ret_q;
+    if (p < mm_win.g_lo) p = mm_win.g_lo;
+    if (q > mm_win.g_hi) q = mm_win.g_hi;
+    if (p >= q) return ret_q;
+    if (!atomic_load_explicit(count, memory_order_acquire)) return ret_q;
     uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
+    const uint64_t bpp = mm_hps * 8;
     while (i < n) {
-        uint64_t w = atomic_load_explicit(&wbits[i >> 6], memory_order_acquire) >> (i & 63);
-        if (!w) { i = (i | 63) + 1; continue; }
-        i += (uint64_t)__builtin_ctzll(w);
-        break;
+        uint64_t l2_pg = i / bpp;
+        uint64_t l1_w = l2_pg >> 6;
+        if (l1_w < WBITS_L1_WORDS) {
+            uint64_t w1 = atomic_load_explicit(&l1[l1_w], memory_order_acquire) >> (l2_pg & 63);
+            if (!w1) {
+                i = ((l2_pg | 63) + 1) * bpp;
+                continue;
+            }
+            if (!(w1 & 1)) {
+                i = (l2_pg + (uint64_t)__builtin_ctzll(w1)) * bpp;
+                continue;
+            }
+        }
+        uint64_t pg_end = (l2_pg + 1) * bpp;
+        if (pg_end > n) pg_end = n;
+        while (i < pg_end) {
+            uint64_t w = atomic_load_explicit(&bits[i >> 6], memory_order_acquire) >> (i & 63);
+            if (!w) { i = (i | 63) + 1; continue; }
+            i += (uint64_t)__builtin_ctzll(w);
+            if (i >= n) return ret_q;
+            uint64_t r = mm_win.g_lo + i * mm_hps;
+            return r < q ? r : ret_q;
+        }
     }
-    if (i >= n) return q;
-    uint64_t r = mm_win.g_lo + i * mm_hps;
-    return r < q ? r : q;
+    return ret_q;
 }
 
-/* Drop every watch (fork child, exec): a fresh zero bitmap at the same address. */
+/* Clear watch bits of host pages [p, q); vbits stays sticky across unmaps until exec/fork reset. */
+void mm_unwatch_range(uint64_t p, uint64_t q)
+{
+    if (p >= q) return;
+    if (p < mm_win.g_lo) p = mm_win.g_lo;
+    if (q > mm_win.g_hi) q = mm_win.g_hi;
+    if (p >= q) return;
+    wbits_clear_range(p, q);
+}
+
+/* First watched host page in [p, q), or q. Zero words are skipped via L1 and L2 bitmaps. */
+uint64_t mm_next_watched(uint64_t p, uint64_t q)
+{
+    return bitmap_next_set_l1(wbits, wbits_l1, &g_watched_pages, p, q);
+}
+
+/* First SMC-validated host page in [p, q), or q. */
+uint64_t mm_next_validated(uint64_t p, uint64_t q)
+{
+    return bitmap_next_set_l1(vbits_get(), vbits_l1, &g_validated_pages, p, q);
+}
+
+/* Drop every watch and validation bit (fork child, exec): fresh zero bitmaps at the same addresses. */
 void mm_watch_clear_all(void)
 {
+    atomic_store_explicit(&g_watched_pages, 0, memory_order_release);
+    memset((void *)wbits_l1, 0, sizeof wbits_l1);
     if (wbits) bitmap_map((void *)wbits);
+    _Atomic uint64_t *vp = vbits_get();
+    atomic_store_explicit(&g_validated_pages, 0, memory_order_release);
+    memset((void *)vbits_l1, 0, sizeof vbits_l1);
+    if (vp) bitmap_map((void *)vp);
 }
 
 static lkd_mm *cur_mm(void)
@@ -294,6 +416,7 @@ int lkd_mm_watch_code(uint64_t gva, uint64_t len)
     if (!len) return 0;
     uint64_t end = gva + len;
     if (end < gva || !in_window(gva) || end > mm_win.g_hi) return -LX_EFAULT;
+    atomic_store_explicit(&mm->watch_active, 1, memory_order_release);
     uint64_t p0 = HP_DOWN(gva), pe = HP_UP(end);
     int all = 1;
     for (uint64_t p = p0; p < pe && all; p += mm_hps) all = mm_watched(p);
@@ -610,8 +733,43 @@ void lkd_mm_guard_close(uint64_t page)
     mm_watch_unlock();
 }
 
+void lkd_mm_note_validated(uint64_t gva)
+{
+    if (!in_window(gva)) return;
+    _Atomic uint64_t *vp = vbits_ensure();
+    if (!vp) return;
+    uint64_t p = HP_DOWN(gva);
+    uint64_t i = idx(p), m = 1ull << (i & 63);
+    uint64_t l2_pg = i / (mm_hps * 8);
+    uint64_t l1_w = l2_pg >> 6;
+    uint64_t l1_m = 1ull << (l2_pg & 63);
+    if (l1_w < WBITS_L1_WORDS && !(atomic_load_explicit(&vbits_l1[l1_w], memory_order_relaxed) & l1_m))
+        atomic_fetch_or_explicit(&vbits_l1[l1_w], l1_m, memory_order_release);
+    atomic_fetch_add_explicit(&g_validated_pages, 1, memory_order_seq_cst);
+    uint64_t old = atomic_fetch_or_explicit(&vp[i >> 6], m, memory_order_seq_cst);
+    if (old & m) atomic_fetch_sub_explicit(&g_validated_pages, 1, memory_order_relaxed);
+    lkd_mm *mm = cur_mm();
+    if (mm) atomic_store_explicit(&mm->watch_active, 1, memory_order_release);
+}
+
+int mm_range_needs_inval(lkd_mm *mm, uint64_t s, uint64_t e, int had_exec)
+{
+    if (s >= e) return 0;
+    if (!mm || !atomic_load_explicit(&mm->watch_active, memory_order_acquire)) return 1;
+    if (had_exec) return 1;
+    for (mm_vma *v = vt_first_end_after(&mm->vt, s); v && v->start < e; v = vt_next(&mm->vt, v)) {
+        if (v->prot & LX_PROT_EXEC) return 1;
+    }
+    uint64_t p0 = HP_DOWN(s), pe = HP_UP(e);
+    if (p0 < mm_win.g_lo) p0 = mm_win.g_lo;
+    if (pe > mm_win.g_hi) pe = mm_win.g_hi;
+    if (p0 >= pe) return 0;
+    return mm_next_watched(p0, pe) < pe || mm_next_validated(p0, pe) < pe;
+}
+
 void lkd_mm_guard_close_all(void)
 {
+    if (__builtin_expect(!atomic_load_explicit(&mm_any_guarded, memory_order_relaxed), 1)) return;
     while (guard_open_n > 0) lkd_mm_guard_close(guard_open[--guard_open_n]);
 }
 

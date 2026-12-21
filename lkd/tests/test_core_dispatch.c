@@ -52,7 +52,7 @@ static void install_test_syscalls(void)
 
 static lkd_sysreq rq(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    lkd_sysreq r = { nr, { a0, a1, a2, a3, a4, a5 } };
+    lkd_sysreq r = { nr, { a0, a1, a2, a3, a4, a5 }, 0 };
     return r;
 }
 
@@ -411,6 +411,34 @@ LT_TEST(fork_host_calls_engine_hooks_in_order_and_forks)
     close(p[0]); close(p[1]);
 }
 
+LT_TEST(sud_uses_sysreq_rip_without_get_regs)
+{
+    lkd_task *t = fake_make_task();
+    uint8_t sel = 1;
+    t->sud_on = 1;
+    t->sud_offset = 0x10000;
+    t->sud_len = 0x2000;
+    t->sud_selector = (uint64_t)(uintptr_t)&sel;
+    fake_cpu_of(t)->running = 1; /* ops->get_regs returns -LX_ESRCH while running */
+
+    int64_t rax = 0;
+    lkd_sysreq r = rq(LKD_NR_read, 3, 0, 0, 0, 0, 4);
+    r.rip = 0x10800; /* inside SUD allow range */
+    LT_EQ(lkd_syscall(t, &r, &rax), LKD_RETURN);
+    LT_EQ(rax, 7);
+
+    r.rip = 0x20000; /* outside SUD allow range with selector=1 -> SIGSYS without get_regs */
+    atomic_store(&t->pending.bits, 0);
+    atomic_store(&t->flags, 0);
+    rax = 0;
+    LT_EQ(lkd_syscall(t, &r, &rax), LKD_RETURN);
+    LT_EQ(rax, (int64_t)LKD_NR_read);
+    LT_CHECK((atomic_load(&t->pending.bits) & LX_SIGBIT(LX_SIGSYS)) != 0);
+
+    fake_cpu_of(t)->running = 0;
+    t->sud_on = 0;
+}
+
 int main(void)
 {
     init_rc = fake_engine_init();
@@ -433,5 +461,6 @@ int main(void)
     LT_RUN(block_sleep_and_poll_set);
     LT_RUN(fork_host_calls_engine_hooks_in_order_and_forks);
     LT_RUN(duplicate_registration_is_refused_and_first_owner_kept);
+    LT_RUN(sud_uses_sysreq_rip_without_get_regs);
     return lt_finish();
 }
