@@ -120,7 +120,7 @@ static uint32_t sock_poll(lkd_fdobj *o, uint32_t want)
 {
     struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT, .revents = 0 };
     if (want & LX_POLLPRI) p.events |= POLLPRI;
-    if (poll(&p, 1, 0) < 0) return LX_POLLERR;
+    if (lkd_poll0(&p, 1) < 0) return LX_POLLERR;
     return sock_translate_hrev(o, p.revents);
 }
 

@@ -454,8 +454,9 @@ out:
 
 struct ready { uint32_t events; uint64_t data; };
 
-/* One pass: collect up to max ready events into out (host memory). Returns the count. */
-static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
+/* One pass: collect up to max ready events into out (host memory). Returns the count. kq_ready: the kqueue was just
+ * seen readable. */
+static int ep_collect(lkd_fdobj *eo, struct ready *out, int max, int kq_ready)
 {
     struct ep *ep = eo->priv;
     int n = 0;
@@ -497,7 +498,8 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
 
     /* 2. kqueue candidates: coalesce filters per (slot, gen) and synthesize short hrev to avoid per-fd poll() */
     struct timespec zero = { 0, 0 };
-    int kn = kevent(ep_kq(eo), NULL, 0, kev, EP_KEV_BATCH, &zero);
+    int kq = ep_kq(eo);
+    int kn = kq_ready ? kevent(kq, NULL, 0, kev, EP_KEV_BATCH, &zero) : lkd_kevent0(kq, kev, EP_KEV_BATCH);
     if (kn <= 0) return n;
     int ncand = 0;
     for (int k = 0; k < kn; k++) {
@@ -587,8 +589,9 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
     struct ready *rd = cap <= 128 ? stack_rd : malloc((size_t)cap * sizeof *rd);
     if (!rd) { lkd_fdobj_put(eo); return -LX_ENOMEM; }
     int64_t ret;
+    int kq_ready = 0;
     for (;;) {
-        int n = ep_collect(eo, rd, cap);
+        int n = ep_collect(eo, rd, cap, kq_ready);
         if (n > 0) {
             if (n <= 128) {
                 struct lx_epoll_event stack_ev[128];
@@ -615,6 +618,7 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
         int w = lkd_block_wait_fd(t, ep_kq(eo), POLLIN, deadline);
         if (w == -LX_ERESTARTSYS) { ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR; goto done; }
         if (w < 0) { ret = w; goto done; }
+        kq_ready = w > 0;
         if (w == 0) deadline = 0;               /* timed out: one last scan */
     }
 done:

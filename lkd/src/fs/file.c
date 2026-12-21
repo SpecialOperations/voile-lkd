@@ -557,7 +557,7 @@ static uint32_t stream_poll_hrev(lkd_fdobj *o, uint32_t want, short hrev)
 static uint32_t stream_poll(lkd_fdobj *o, uint32_t want)
 {
     struct pollfd p = { .fd = o->host_fd, .events = POLLIN | POLLOUT };
-    if (poll(&p, 1, 0) < 0) return 0;
+    if (lkd_poll0(&p, 1) < 0) return 0;
     return stream_poll_hrev(o, want, p.revents);
 }
 

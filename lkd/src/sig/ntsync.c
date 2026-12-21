@@ -1,25 +1,49 @@
-/* ntsync.c: /dev/ntsync (semaphores, mutexes, events and multi-object waits). Owner: sig.
- * Models drivers/misc/ntsync.c (Linux 6.14).
+/* ntsync.c: /dev/ntsync. Models drivers/misc/ntsync.c (Linux 6.14) and include/uapi/linux/ntsync.h. Owner: sig.
  *
- * Locking & Fast-Path Hierarchy:
- *   - 64 cache-line-padded bucket spinlocks (g_nt->buckets[0..63]): guard per-object state,
- *     per-object waiter lists, and waits/wakes on slot `s` (bucket = (s - 1) & 63).
- *     Multi-object, alert, and WAIT_ALL operations lock ONLY the sorted distinct buckets
- *     of the objects involved (ascending bucket index to prevent deadlock).
- *   - Global metadata spinlock (g_nt->meta_lock): lowest rank; guards free list, inode hash,
- *     waiter slot table, and devices.
- *   - Wait-all guard (g_nt->wait_all_rwlock.wlock): exclusive host-exit cleanup lock.
- *   - Lock-free / per-object atomic fast path: uncontended single-object EVENT_SET, EVENT_RESET,
- *     and WAIT_ANY(count == 1) on NT_EVENT when nwait == 0 operate directly on o->ev_word via
- *     seq_cst CAS without touching any spinlock.
+ * Wine 11 (dlls/ntdll/unix/sync.c, server/inproc_sync.c) keeps NT events, mutexes and semaphores in this
+ * device when it can open it: wineserver creates the objects and hands each process a descriptor of the
+ * objects it uses, and waits and signals then stay in the process instead of being wineserver round trips
+ * (about 12 us each under LKD; Rocket League makes tens of thousands a second).
  *
- * All locks in struct nt_shm use sig_spin_lock (PID-based robust spinlocks) because ntsync.shm
- * is MAP_SHARED across forked host processes.
+ * State. Every guest process is its own host process, so the device and its objects live in "ntsync2.shm" of
+ * the family directory, mapped MAP_SHARED by every process that uses them. The locks are the kernel's, as spin
+ * locks (holder's host pid, taken over from a dead holder, futex.c): one per object (its state, its queues, its
+ * references), and wait_all_lock for whatever touches several objects at once, WAIT_ALL waits and the signals of
+ * an object such a wait names (nall). A third, table_lock, guards the allocation of slots and the inode hash.
+ * Order: wait_all_lock, table_lock, object lock; only a holder of wait_all_lock holds several object locks. With one
+ * lock for everything, 8 threads that poll events of their own take 4.7 us a poll instead of 0.24, and a game's threads
+ * make 250,000 calls a second (ELDEN RING NIGHTREIGN). The 2 in the file's name is its layout's version. Zero-filled
+ * memory is an empty table.
+ *
+ * Identity. A guest descriptor of a device or an object is an fd object whose private part names a slot and
+ * its generation. Its host side is an anchor: the read end of a host pipe whose write end is closed; its
+ * inode is unique while it is open. The slot records the inode and a hash finds the slot again from it, so
+ * SCM_RIGHTS carries the anchor and the receiver gets the same object (lkd_ntsync_import). macOS gives the inode
+ * to another pipe once the anchor is closed everywhere: a new anchor takes it from a slot that outlived its own
+ * (slot_retire).
+ *
+ * Lifetime. A slot counts the fd objects that refer to it in every process (created, received), plus one per
+ * object of a device and one per queued wait. The last release frees it. A host process does not close its
+ * guest descriptors when it exits (the host kernel closes its fds), so the exit of its last guest process
+ * releases what it still holds (sig_ntsync_host_exit); only a process killed outright leaks its references, until
+ * a new anchor gets the inode of the slot's.
+ * A fork child's copies are not counted and do not release: the child execs or exits, as Wine's do; a child
+ * that keeps using an object after its parent closed it finds it gone (-EINVAL). An anchor received through
+ * SCM_RIGHTS must also look like one (no writer, empty), so that an ordinary pipe that happens to get the
+ * inode of a leaked anchor is never taken for an object.
+ *
+ * Waits follow the kernel. A wait first tries to acquire what it names; otherwise it queues an entry on each object
+ * and sleeps on the sleeper of its waiter slot (futex.c), which signals to its task ring. A task keeps its slot from
+ * one wait to the next. Whoever changes an object then acquires it for the waiters it satisfies, oldest first,
+ * WAIT_ALL waiters before WAIT_ANY ones (try_wake_all_obj, try_wake_any_obj): pulsed and auto-reset events and mutexes
+ * are handed over exactly. The waiter's word tells who was first (the kernel's q->signaled): the object a waker
+ * acquired for it, or the waiter's own timeout. The wake itself, a system call, comes after the locks. A waiter whose
+ * process died is dropped instead of being handed objects.
  */
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <stddef.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,47 +52,12 @@
 #include "sig_priv.h"
 
 #define NT_OBJS 65536u
-#define NT_HASH 131072u /* power of two >= 2 * NT_OBJS */
-#define NT_WAITERS 2048u
+#define NT_HASH 131072u /* power of two, twice the slots: linear probing never fills it */
+#define NT_WAITERS 4096u
 #define NT_MAX_WAIT 64u
+#define NT_ENTS (NT_MAX_WAIT + 1) /* and the alert */
+#define NT_CLOSED 0x7fffffffu      /* a waiter's word: it gave up, nothing may be acquired for it */
 #define NT_WAIT_REALTIME 0x1u
-#define NT_BUCKETS 64u
-#define NT_VERIFIED_PIDS 32
-#define NT_LIVE_CACHE_SLOTS 64u
-#define NT_LIVE_TTL_MS 40u /* ~40 ms in 1.048 ms (>> 20 ns) ticks */
-
-static _Atomic uint64_t g_live_cache[NT_LIVE_CACHE_SLOTS];
-
-static inline uint32_t nt_now_tick(void)
-{
-    return (uint32_t)(lkd_host_mono_ns() >> 20);
-}
-
-static inline int nt_pid_cached_alive(int32_t pid, uint32_t now_tick)
-{
-    if (pid <= 0) return 0;
-    uint64_t entry = atomic_load_explicit(&g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)],
-                                          memory_order_relaxed);
-    if ((int32_t)(uint32_t)entry != pid) return 0;
-    return (uint32_t)(now_tick - (uint32_t)(entry >> 32)) < NT_LIVE_TTL_MS;
-}
-
-static inline void nt_pid_cache_alive(int32_t pid, uint32_t now_tick)
-{
-    if (pid <= 0) return;
-    uint64_t entry = ((uint64_t)now_tick << 32) | (uint32_t)pid;
-    atomic_store_explicit(&g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)],
-                          entry, memory_order_relaxed);
-}
-
-static inline void nt_pid_cache_drop(int32_t pid)
-{
-    if (pid <= 0) return;
-    _Atomic uint64_t *slot = &g_live_cache[(uint32_t)pid & (NT_LIVE_CACHE_SLOTS - 1)];
-    uint64_t entry = atomic_load_explicit(slot, memory_order_relaxed);
-    if ((int32_t)(uint32_t)entry == pid)
-        atomic_compare_exchange_strong_explicit(slot, &entry, 0, memory_order_relaxed, memory_order_relaxed);
-}
 
 /* include/uapi/linux/ntsync.h: _IOW / _IOR / _IOWR('N', nr, type), asm-generic/ioctl.h encoding */
 #define NT_IOC(dir, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)'N' << 8) | (uint32_t)(nr))
@@ -94,76 +83,36 @@ _Static_assert(sizeof(struct nt_wait_args) == 40, "struct ntsync_wait_args");
 
 enum { NT_FREE = 0, NT_DEV, NT_SEM, NT_MUTEX, NT_EVENT };
 
-/* Per-object lock-free event word bit layout (ABA-free with 32-bit generation):
- *   bits 32..63 : gen (nonzero while live)
- *   bit  0      : signaled
- *   bit  1      : manual reset
- *   bit  2      : is_event (1 iff NT_EVENT)
- *   bit  3      : slow_lock (set under bucket lock while slow path mutates/waits)
- *   bits 4..31  : nwait (queued waiters referencing this event)
- */
-#define EV_SIGNALED    (1ull << 0)
-#define EV_MANUAL      (1ull << 1)
-#define EV_IS_EVENT    (1ull << 2)
-#define EV_SLOW_LOCK   (1ull << 3)
-#define EV_NWAIT_SHIFT 4u
-#define EV_NWAIT_MASK  (0x0fffffffull << EV_NWAIT_SHIFT)
-#define EV_GEN_SHIFT   32u
+struct nt_list { uint32_t head, tail; }; /* entry numbers, 0 none */
 
-#define NT_LINKS_PER_W (NT_MAX_WAIT + 1u)
-#define NT_WLINK_ALL   0x1u
-#define NT_WLINK_ALERT 0x2u
-
-struct nt_wlink {
-    uint32_t slot;
-    uint32_t pos;       /* WAIT_ANY index (0..count-1) or count for alert */
-    uint32_t flags;     /* NT_WLINK_ALL / NT_WLINK_ALERT */
-    uint32_t prev;      /* 1-based link_id, 0 = head */
-    uint32_t next;      /* 1-based link_id, 0 = tail */
-};
-
-struct nt_obj {
-    _Atomic uint64_t ev_word;      /* lock-free fast-path word for NT_EVENT */
-    _Atomic uint32_t type, gen, dev; /* dev: slot of the object's device (1-based), 0 for a device */
-    uint32_t refs;
-    uint64_t ino;                  /* anchor identity */
+struct nt_obj { /* a cache line each: objects of different threads do not share one */
+    _Alignas(128) _Atomic uint32_t lock;
+    uint32_t type, gen, refs, dev; /* dev: slot of the object's device (1-based), 0 for a device */
     uint32_t a, b, c;              /* sem: count, max; mutex: owner, count, abandoned; event: manual, signaled */
-    uint32_t nwait;                /* queued waits that name it (objects and alerts) */
-    uint32_t wait_head, wait_tail; /* per-object doubly-linked waiter links (1-based link_id) */
-    uint32_t nwait_all;            /* queued WAIT_ALL links referencing this object */
+    uint64_t ino;                  /* anchor identity */
+    uint32_t nwait;                /* queued entries that name it (objects and alerts) */
+    _Atomic uint32_t nall;         /* WAIT_ALL entries among them: changes with wait_all_lock held as well */
+    struct nt_list any, all;
     uint32_t next_free;
 };
 
+struct nt_ent { uint32_t next, prev, slot; }; /* number: waiter index * NT_ENTS + position + 1; slot 0: not queued */
+
 struct nt_waiter {
-    uint32_t used, all, count, alert; /* alert: slot (1-based) or 0 */
-    uint32_t owner, sleeper;          /* sleeper: shared sleeper index of futex.c */
-    _Atomic uint32_t done;            /* 1 once a waker claimed this waiter */
-    uint32_t index;                   /* result index */
-    int32_t err, pid;                 /* err: 0 or -LX_EOWNERDEAD; pid: host pid of the waiting process */
-    uint32_t nlinks;
-    uint32_t obj[NT_MAX_WAIT];        /* slots (1-based) */
-    struct nt_wlink links[NT_LINKS_PER_W];
+    _Alignas(128) struct fx_sleeper s; /* word: 0 waiting, else 1 + index acquired, or NT_CLOSED */
+    _Atomic uint32_t used;             /* host pid of the task that owns it */
+    uint32_t count, owner;             /* entry count: the alert */
+    int32_t err;                       /* 0 or -LX_EOWNERDEAD */
+    struct nt_ent e[NT_ENTS];
 };
 
 struct nt_hent { uint64_t ino; uint32_t slot, _pad; };
 
-struct nt_bucket {
-    _Alignas(64) _Atomic uint32_t lock;
-    uint8_t pad[60];
-};
-_Static_assert(sizeof(struct nt_bucket) == 64, "nt_bucket cache line");
-
-struct nt_rwlock {
-    _Alignas(64) _Atomic uint32_t wlock;
-    uint8_t pad[60];
-};
-_Static_assert(sizeof(struct nt_rwlock) == 64, "nt_rwlock cache line");
-
 struct nt_shm {
-    struct nt_rwlock wait_all_rwlock;
-    struct nt_bucket buckets[NT_BUCKETS];
-    _Alignas(64) _Atomic uint32_t meta_lock;
-    uint32_t high, free_head, whint;
+    _Alignas(128) _Atomic uint32_t wait_all_lock;
+    _Alignas(128) _Atomic uint32_t table_lock;
+    uint32_t high, free_head;
+    _Alignas(128) _Atomic uint32_t whint;
     struct nt_hent hash[NT_HASH];
     struct nt_obj o[NT_OBJS];
     struct nt_waiter w[NT_WAITERS];
@@ -172,24 +121,11 @@ struct nt_shm {
 struct nt_file { uint32_t slot, gen; pid_t pid; int anchor; struct nt_file *prev, *next; };
 
 static struct nt_shm *g_nt;
-static _Atomic int32_t g_nt_pid;
 /* The descriptors of this host process, released at its exit (sig_ntsync_host_exit). */
 static pthread_mutex_t g_files_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct nt_file *g_files;
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static const lkd_fd_ops g_dev_ops, g_obj_ops;
-
-static void nt_atfork_child(void) { atomic_store_explicit(&g_nt_pid, 0, memory_order_relaxed); }
-
-static inline int32_t nt_mypid(void)
-{
-    int32_t p = atomic_load_explicit(&g_nt_pid, memory_order_relaxed);
-    if (__builtin_expect(!p, 0)) {
-        p = (int32_t)getpid();
-        atomic_store_explicit(&g_nt_pid, p, memory_order_relaxed);
-    }
-    return p;
-}
 
 /* ---- the shared file ---------------------------------------------------------------------------- */
 
@@ -198,15 +134,10 @@ static struct nt_shm *nt_map(void)
     struct nt_shm *m = __atomic_load_n(&g_nt, __ATOMIC_ACQUIRE);
     if (m) return m;
     pthread_mutex_lock(&g_map_lock);
-    static int atfork_done;
-    if (!atfork_done) {
-        pthread_atfork(NULL, NULL, nt_atfork_child);
-        atfork_done = 1;
-    }
     if (!g_nt) {
         const char *d = lkd_famsvc_dir();
         char path[1024];
-        if (d && snprintf(path, sizeof path, "%s/ntsync.shm", d) < (int)sizeof path) {
+        if (d && snprintf(path, sizeof path, "%s/ntsync2.shm", d) < (int)sizeof path) {
             int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (fd >= 0) {
                 struct stat st;
@@ -230,91 +161,16 @@ int lkd_ntsync_available(void)
     return lkd_famsvc_dir() != NULL;
 }
 
-static inline uint32_t bucket_idx(uint32_t slot) { return (slot - 1u) & (NT_BUCKETS - 1u); }
-static inline void bucket_lock(uint32_t slot) { sig_spin_lock(&g_nt->buckets[bucket_idx(slot)].lock); }
-static inline void bucket_unlock(uint32_t slot) { sig_spin_unlock(&g_nt->buckets[bucket_idx(slot)].lock); }
-static inline void meta_lock(void) { sig_spin_lock(&g_nt->meta_lock); }
-static inline void meta_unlock(void) { sig_spin_unlock(&g_nt->meta_lock); }
-static inline int wait_all_active(void)
-{
-    return atomic_load_explicit(&g_nt->wait_all_rwlock.wlock, memory_order_acquire) != 0;
-}
-
-/* Insert bucket b into strictly ascending array out[0..*nb-1]; returns 1 if added. */
-static inline int bucket_insert(uint32_t *out, uint32_t *nb, uint32_t b)
-{
-    uint32_t i = 0;
-    while (i < *nb && out[i] < b) i++;
-    if (i < *nb && out[i] == b) return 0;
-    for (uint32_t j = *nb; j > i; j--) out[j] = out[j - 1];
-    out[i] = b;
-    (*nb)++;
-    return 1;
-}
-
-static void buckets_lock(const uint32_t *b, uint32_t nb)
-{
-    for (uint32_t i = 0; i < nb; i++)
-        sig_spin_lock(&g_nt->buckets[b[i]].lock);
-}
-
-static void buckets_unlock(const uint32_t *b, uint32_t nb)
-{
-    for (uint32_t i = nb; i > 0; i--)
-        sig_spin_unlock(&g_nt->buckets[b[i - 1]].lock);
-}
-
-static void wait_all_lock(void)
-{
-    sig_spin_lock(&g_nt->wait_all_rwlock.wlock);
-    for (uint32_t i = 0; i < NT_BUCKETS; i++)
-        sig_spin_lock(&g_nt->buckets[i].lock);
-    meta_lock();
-}
-
-static void wait_all_unlock(void)
-{
-    meta_unlock();
-    for (int i = (int)NT_BUCKETS - 1; i >= 0; i--)
-        sig_spin_unlock(&g_nt->buckets[i].lock);
-    sig_spin_unlock(&g_nt->wait_all_rwlock.wlock);
-}
-
 static struct nt_obj *obj(uint32_t slot) { return &g_nt->o[slot - 1]; }
-static struct nt_waiter *waiter(uint32_t i) { return &g_nt->w[i - 1]; }
+static void obj_lock(struct nt_obj *o) { sig_spin_lock(&o->lock); }
+static void obj_unlock(struct nt_obj *o) { sig_spin_unlock(&o->lock); }
+static void table_lock(void) { sig_spin_lock(&g_nt->table_lock); }
+static void table_unlock(void) { sig_spin_unlock(&g_nt->table_lock); }
+static void all_lock(void) { sig_spin_lock(&g_nt->wait_all_lock); }
+static void all_unlock(void) { sig_spin_unlock(&g_nt->wait_all_lock); }
+static uint32_t ld(const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 
-/* ---- event atomic word sync (bucket lock held) -------------------------------------------------- */
-
-static inline uint64_t ev_pack(struct nt_obj *o)
-{
-    uint32_t gen = atomic_load_explicit(&o->gen, memory_order_relaxed);
-    return ((uint64_t)gen << EV_GEN_SHIFT) | EV_IS_EVENT
-           | (o->a ? EV_MANUAL : 0ull)
-           | (o->b ? EV_SIGNALED : 0ull)
-           | (((uint64_t)o->nwait << EV_NWAIT_SHIFT) & EV_NWAIT_MASK);
-}
-
-/* Enter slow section for `o`: stalls any concurrent lock-free CAS and pulls latest signaled state.
- * Returns 1 if EV_SLOW_LOCK was already held by an enclosing slow section (nested call), 0 otherwise. */
-static inline int ev_slow_enter(struct nt_obj *o)
-{
-    if (!o || atomic_load_explicit(&o->type, memory_order_relaxed) != NT_EVENT) return 1;
-    uint64_t prev = atomic_fetch_or_explicit(&o->ev_word, EV_SLOW_LOCK, memory_order_seq_cst);
-    if (prev & EV_SLOW_LOCK) return 1;
-    uint32_t gen = atomic_load_explicit(&o->gen, memory_order_relaxed);
-    if ((prev & EV_IS_EVENT) && (uint32_t)(prev >> EV_GEN_SHIFT) == gen)
-        o->b = (prev & EV_SIGNALED) ? 1u : 0u;
-    return 0;
-}
-
-/* Publish slow-path event state and release EV_SLOW_LOCK so lock-free fast path may resume. */
-static inline void ev_slow_exit(struct nt_obj *o)
-{
-    if (!o || atomic_load_explicit(&o->type, memory_order_relaxed) != NT_EVENT) return;
-    atomic_store_explicit(&o->ev_word, ev_pack(o), memory_order_release);
-}
-
-/* ---- anchors and the inode hash (meta_lock held) ------------------------------------------------ */
+/* ---- anchors and the inode hash (table_lock) ------------------------------------------------------- */
 
 static uint32_t hash_home(uint64_t ino) { return (uint32_t)((ino * 0x9e3779b97f4a7c15ull) >> 40) & (NT_HASH - 1); }
 
@@ -356,87 +212,104 @@ static int anchor_new(uint64_t *ino)
     if (pipe(p) < 0) return (int)LKD_HOST_ERR();
     close(p[1]);
     fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[0], F_SETFL, O_NONBLOCK); /* lkd_ntsync_import reads it */
     struct stat st;
     if (fstat(p[0], &st) < 0 || !st.st_ino) { close(p[0]); return -LX_ENFILE; }
     *ino = st.st_ino;
     return p[0];
 }
 
-/* ---- slots (buckets[slot] + meta_lock held, or meta_lock alone for NT_DEV) ----------------------- */
+/* ---- slots -------------------------------------------------------------------------------------- */
 
-/* Caller holds meta_lock; also holds buckets[s] whenever s may be a non-device object. */
-static void slot_put_locked(uint32_t s)
+/* Frees slot s when its last reference is gone, with table_lock held. */
+static void slot_free_locked(uint32_t s, uint32_t gen)
 {
     struct nt_obj *o = obj(s);
-    if (atomic_load_explicit(&o->type, memory_order_relaxed) == NT_FREE || !o->refs || --o->refs) return;
-    hash_del(o->ino, s);
-    uint32_t dev = atomic_load_explicit(&o->dev, memory_order_relaxed);
-    atomic_store_explicit(&o->ev_word, 0, memory_order_seq_cst);
-    atomic_store_explicit(&o->type, NT_FREE, memory_order_release);
-    o->next_free = g_nt->free_head;
-    g_nt->free_head = s;
-    /* NT_DEV has no waiters or ev_word and is modified only under meta_lock. */
-    if (dev && dev != s) slot_put_locked(dev);
+    obj_lock(o);
+    uint32_t dev = 0;
+    int gone = o->type != NT_FREE && o->gen == gen && !o->refs;
+    if (gone) {
+        hash_del(o->ino, s);
+        dev = o->dev;
+        o->type = NT_FREE;
+        o->next_free = g_nt->free_head;
+        g_nt->free_head = s;
+    }
+    obj_unlock(o);
+    if (!gone || !dev) return;
+    o = obj(dev);
+    obj_lock(o);
+    gen = o->gen;
+    gone = o->type == NT_DEV && o->refs && !--o->refs;
+    obj_unlock(o);
+    if (gone) slot_free_locked(dev, gen);
 }
 
-/* Retire stale slot holding an old pipe inode now reused for a new anchor.
- * Caller holds buckets[s] + meta_lock. */
-static void slot_retire_locked(uint64_t ino, uint32_t s)
+static void slot_reap(uint32_t s, uint32_t gen)
 {
+    table_lock();
+    slot_free_locked(s, gen);
+    table_unlock();
+}
+
+/* Drops a reference of the slot that still has this generation. */
+static void slot_put_gen(uint32_t s, uint32_t gen)
+{
+    if (!s || s > NT_OBJS) return;
+    struct nt_obj *o = obj(s);
+    obj_lock(o);
+    int gone = o->type != NT_FREE && o->gen == gen && o->refs && !--o->refs;
+    obj_unlock(o);
+    if (gone) slot_reap(s, gen);
+}
+
+/* The anchor of a new slot is open, and macOS gives a pipe's inode again once the pipe is closed: a slot that
+ * still names this inode lost every descriptor with references left (a process that died without releasing its
+ * own, a wait still queued on it). A receiver of the new anchor would find that slot, and wait on an object
+ * nobody signals. So the inode goes to the new slot alone, and the old one keeps only what its queued waits hold.
+ * table_lock held. */
+static void slot_retire(uint64_t ino)
+{
+    uint32_t s = hash_get(ino);
+    if (!s) return;
     struct nt_obj *o = obj(s);
     hash_del(ino, s);
-    if (atomic_load_explicit(&o->type, memory_order_relaxed) == NT_DEV || o->refs <= o->nwait)
-        return; /* a device goes with its objects */
-    o->refs = o->nwait + 1;
-    slot_put_locked(s);
+    obj_lock(o);
+    uint32_t gen = o->gen;
+    int gone = 0;
+    if (o->type != NT_DEV && o->type != NT_FREE) { /* a device goes with its objects */
+        if (o->refs > o->nwait) o->refs = o->nwait;
+        gone = !o->refs;
+    }
+    obj_unlock(o);
+    if (gone) slot_free_locked(s, gen);
 }
 
-/* Reserve a free slot with type == NT_FREE; retire any colliding old inode first. */
-static uint32_t slot_reserve(uint64_t ino)
+/* table_lock held. The object is live, with one reference, once this returns. */
+static uint32_t slot_alloc(uint32_t type, uint64_t ino, uint32_t dev, uint32_t a, uint32_t b, uint32_t c, uint32_t *gen)
 {
-    for (;;) {
-        meta_lock();
-        uint32_t old_s = hash_get(ino);
-        if (old_s && atomic_load_explicit(&obj(old_s)->type, memory_order_relaxed) != NT_DEV) {
-            uint32_t old_gen = atomic_load_explicit(&obj(old_s)->gen, memory_order_relaxed);
-            meta_unlock();
-            bucket_lock(old_s);
-            meta_lock();
-            if (hash_get(ino) == old_s &&
-                atomic_load_explicit(&obj(old_s)->gen, memory_order_relaxed) == old_gen &&
-                atomic_load_explicit(&obj(old_s)->type, memory_order_relaxed) != NT_DEV)
-                slot_retire_locked(ino, old_s);
-            meta_unlock();
-            bucket_unlock(old_s);
-            continue;
-        }
-        if (old_s && atomic_load_explicit(&obj(old_s)->type, memory_order_relaxed) == NT_DEV)
-            hash_del(ino, old_s);
-        uint32_t s = g_nt->free_head;
-        if (s) g_nt->free_head = obj(s)->next_free;
-        else if (g_nt->high < NT_OBJS) s = ++g_nt->high;
-        else { meta_unlock(); return 0; }
-        meta_unlock();
-
-        bucket_lock(s);
-        struct nt_obj *o = obj(s);
-        uint32_t gen = atomic_load_explicit(&o->gen, memory_order_relaxed) + 1u;
-        if (!gen) gen = 1u;
-        atomic_store_explicit(&o->ev_word, 0, memory_order_release);
-        atomic_store_explicit(&o->type, NT_FREE, memory_order_release);
-        atomic_store_explicit(&o->gen, gen, memory_order_release);
-        atomic_store_explicit(&o->dev, 0, memory_order_relaxed);
-        o->refs = 0;
-        o->ino = 0;
-        o->a = o->b = o->c = 0;
-        o->nwait = 0;
-        o->wait_head = 0;
-        o->wait_tail = 0;
-        o->nwait_all = 0;
-        o->next_free = 0;
-        bucket_unlock(s);
-        return s;
-    }
+    slot_retire(ino);
+    uint32_t s = g_nt->free_head;
+    if (s) g_nt->free_head = obj(s)->next_free;
+    else if (g_nt->high < NT_OBJS) s = ++g_nt->high;
+    else return 0;
+    struct nt_obj *o = obj(s);
+    obj_lock(o);
+    if (!++o->gen) o->gen = 1;
+    o->refs = 1;
+    o->dev = dev;
+    o->a = a;
+    o->b = b;
+    o->c = c;
+    o->ino = ino;
+    o->nwait = 0;
+    atomic_store(&o->nall, 0);
+    o->any = o->all = (struct nt_list){ 0, 0 };
+    *gen = o->gen;
+    __atomic_store_n(&o->type, type, __ATOMIC_RELEASE);
+    obj_unlock(o);
+    hash_put(ino, s);
+    return s;
 }
 
 /* The live object of slot/gen with the expected type (NT_DEV, an object type, or 0 for any object). */
@@ -444,28 +317,28 @@ static struct nt_obj *live(uint32_t s, uint32_t gen, uint32_t type)
 {
     if (!s || s > NT_OBJS) return NULL;
     struct nt_obj *o = obj(s);
-    uint32_t t = atomic_load_explicit(&o->type, memory_order_acquire);
-    uint32_t g = atomic_load_explicit(&o->gen, memory_order_acquire);
-    if (t == NT_FREE || g != gen) return NULL;
+    uint32_t t = ld(&o->type);
+    if (t == NT_FREE || ld(&o->gen) != gen) return NULL;
     if (type ? t != type : t == NT_DEV) return NULL;
     return o;
 }
 
-/* ---- signaled state and acquisition (locked, ev_slow_enter done for NT_EVENT) ------------------- */
+/* ---- signaled state and acquisition (object lock) --------------------------------------------------- */
 
-static int is_signaled(struct nt_obj *o, uint32_t owner)
+static int is_signaled(const struct nt_obj *o, uint32_t owner)
 {
-    switch (atomic_load_explicit(&o->type, memory_order_relaxed)) {
-    case NT_SEM: return o->a > 0;
-    case NT_MUTEX: return (!o->a || o->a == owner) && o->b < UINT32_MAX;
-    case NT_EVENT: return o->b != 0;
+    uint32_t a;
+    switch (ld(&o->type)) {
+    case NT_SEM: return ld(&o->a) > 0;
+    case NT_MUTEX: a = ld(&o->a); return (!a || a == owner) && ld(&o->b) < UINT32_MAX;
+    case NT_EVENT: return ld(&o->b) != 0;
     }
     return 0;
 }
 
 static void acquire(struct nt_obj *o, uint32_t owner, int32_t *err)
 {
-    switch (atomic_load_explicit(&o->type, memory_order_relaxed)) {
+    switch (o->type) {
     case NT_SEM: o->a--; break;
     case NT_MUTEX:
         if (o->c) { *err = -LX_EOWNERDEAD; o->c = 0; }
@@ -478,277 +351,171 @@ static void acquire(struct nt_obj *o, uint32_t owner, int32_t *err)
     }
 }
 
-/* ---- per-object waiter links & table (bucket locks + meta_lock) -------------------------------- */
+/* ---- waiters ------------------------------------------------------------------------------------ */
 
-static inline uint32_t link_id(uint32_t wi, uint32_t li)
+/* 0 when something came first (the waiter's timeout, another object), else the waiter is handed index. Its kick
+ * waits in k until the locks are released. */
+static int give(struct nt_waiter *w, uint32_t index, struct sig_kicks *k)
 {
-    return (wi - 1u) * NT_LINKS_PER_W + li + 1u;
+    return sig_kicks_add(k, &w->s, index + 1) >= 0;
 }
 
-static inline uint32_t link_wi(uint32_t lid)
+/* A waiter about to be handed objects: is its process alive? */
+static int waiter_dead(struct nt_waiter *w)
 {
-    return ((lid - 1u) / NT_LINKS_PER_W) + 1u;
+    uint32_t pid = atomic_load_explicit(&w->used, memory_order_relaxed);
+    return pid != (uint32_t)getpid() && (!pid || (kill((pid_t)pid, 0) < 0 && errno == ESRCH));
 }
 
-static inline struct nt_wlink *link_ptr(uint32_t lid)
+/* Slots of the waiters. A task takes one at its first wait and keeps it. */
+static struct nt_waiter *waiter_of(lkd_task *t)
 {
-    uint32_t idx = lid - 1u;
-    return &g_nt->w[idx / NT_LINKS_PER_W].links[idx % NT_LINKS_PER_W];
-}
-
-/* Bucket lock for `slot` held. */
-static void wlink_append(uint32_t slot, uint32_t lid)
-{
-    struct nt_obj *o = obj(slot);
-    struct nt_wlink *l = link_ptr(lid);
-    l->prev = o->wait_tail;
-    l->next = 0;
-    if (o->wait_tail) link_ptr(o->wait_tail)->next = lid;
-    else o->wait_head = lid;
-    o->wait_tail = lid;
-}
-
-/* Bucket lock for `slot` held. */
-static void wlink_remove(uint32_t slot, uint32_t lid)
-{
-    struct nt_obj *o = obj(slot);
-    struct nt_wlink *l = link_ptr(lid);
-    if (l->prev) link_ptr(l->prev)->next = l->next;
-    else o->wait_head = l->next;
-    if (l->next) link_ptr(l->next)->prev = l->prev;
-    else o->wait_tail = l->prev;
-    l->prev = 0;
-    l->next = 0;
-}
-
-static uint32_t waiter_alloc_locked(void)
-{
-    for (uint32_t k = 0; k < NT_WAITERS; k++) {
-        uint32_t i = (g_nt->whint + k) % NT_WAITERS;
-        if (!g_nt->w[i].used) {
+    struct sig_task *st = sig_task_ready(t);
+    if (st->nt_waiter) return &g_nt->w[st->nt_waiter - 1];
+    uint32_t me = (uint32_t)getpid();
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t h = atomic_fetch_add(&g_nt->whint, 1);
+        for (uint32_t k = 0; k < NT_WAITERS; k++) {
+            uint32_t i = (h + k) % NT_WAITERS, z = atomic_load_explicit(&g_nt->w[i].used, memory_order_relaxed);
             struct nt_waiter *w = &g_nt->w[i];
-            w->used = 1;
-            w->all = w->count = w->alert = w->owner = w->sleeper = 0;
-            atomic_store_explicit(&w->done, 0, memory_order_relaxed);
-            w->index = 0;
-            w->err = 0;
-            w->pid = 0;
-            w->nlinks = 0;
-            g_nt->whint = (i + 1) % NT_WAITERS;
-            return i + 1;
+            /* none free: the slot of a process that died, once no object names it any more */
+            if (z && (!pass || !waiter_dead(w))) continue;
+            int queued = 0;
+            for (uint32_t j = 0; j < NT_ENTS; j++) queued |= ld(&w->e[j].slot) != 0;
+            if (queued) continue;
+            if (!atomic_compare_exchange_strong(&w->used, &z, me)) continue;
+            memset(w->e, 0, sizeof w->e);
+            atomic_store(&w->s.word, 0);
+            w->s.shared = 1;
+            w->s.host_pid = (int32_t)me;
+            w->s.tid = t->tid;
+            w->s.task = (uint64_t)(uintptr_t)t;
+            st->nt_waiter = i + 1;
+            return w;
         }
     }
-    return 0;
+    return NULL;
 }
 
-/* Caller holds meta_lock AND every bucket lock for w->links[0..w->nlinks-1].slot. */
-static void waiter_unlink_and_free_meta_held(uint32_t wi)
+void sig_ntsync_task_exit(struct sig_task *st)
 {
-    struct nt_waiter *w = waiter(wi);
-    uint32_t nlinks = w->nlinks;
-    if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
-    for (uint32_t k = 0; k < nlinks; k++) {
-        uint32_t slot = w->links[k].slot;
-        if (!slot || slot > NT_OBJS) continue;
-        struct nt_obj *o = obj(slot);
-        int was = ev_slow_enter(o);
-        wlink_remove(slot, link_id(wi, k));
-        if (o->nwait) o->nwait--;
-        if ((w->links[k].flags & NT_WLINK_ALL) && o->nwait_all) o->nwait_all--;
-        slot_put_locked(slot);
-        if (!was && atomic_load_explicit(&o->type, memory_order_relaxed) == NT_EVENT && o->refs > 0)
-            ev_slow_exit(o);
-    }
-    w->nlinks = 0;
-    w->used = 0;
+    if (!st->nt_waiter || !g_nt) return;
+    atomic_store(&g_nt->w[st->nt_waiter - 1].used, 0);
+    st->nt_waiter = 0;
 }
 
-/* Caller holds every bucket lock for w->links[0..w->nlinks-1].slot, NOT meta_lock. */
-static void waiter_unlink_and_free_locked(uint32_t wi)
+/* ---- queues (object lock) ----------------------------------------------------------------------- */
+
+static struct nt_waiter *ent_waiter(uint32_t n, uint32_t *pos)
 {
-    struct nt_waiter *w = waiter(wi);
-    uint32_t nlinks = w->nlinks;
-    if (nlinks > NT_LINKS_PER_W) nlinks = NT_LINKS_PER_W;
-    for (uint32_t k = 0; k < nlinks; k++) {
-        uint32_t slot = w->links[k].slot;
-        if (!slot || slot > NT_OBJS) continue;
-        struct nt_obj *o = obj(slot);
-        wlink_remove(slot, link_id(wi, k));
-        if (o->nwait) o->nwait--;
-        if ((w->links[k].flags & NT_WLINK_ALL) && o->nwait_all) o->nwait_all--;
-    }
-    meta_lock();
-    for (uint32_t k = 0; k < nlinks; k++) {
-        uint32_t slot = w->links[k].slot;
-        if (slot && slot <= NT_OBJS) slot_put_locked(slot);
-    }
-    w->nlinks = 0;
-    w->used = 0;
-    meta_unlock();
+    *pos = (n - 1) % NT_ENTS;
+    return &g_nt->w[(n - 1) / NT_ENTS];
 }
 
-/* Reap a dead cross-process waiter regardless of w->done (ZERO spinlocks held by caller). */
-static void reap_dead_waiter(uint32_t wi, int32_t dead_pid)
+static struct nt_ent *ent(uint32_t n) { return &g_nt->w[(n - 1) / NT_ENTS].e[(n - 1) % NT_ENTS]; }
+static uint32_t ent_number(const struct nt_waiter *w, uint32_t pos)
 {
-    uint32_t slots[NT_LINKS_PER_W];
-    uint32_t nlinks = 0;
-    int bad = 0;
-    meta_lock();
-    struct nt_waiter *w = waiter(wi);
-    if (!w->used || w->pid != dead_pid) {
-        meta_unlock();
-        return;
-    }
-    nlinks = w->nlinks;
-    if (nlinks == 0) {
-        w->used = 0;
-        meta_unlock();
-        return;
-    }
-    if (nlinks > NT_LINKS_PER_W) {
-        bad = 1;
-    } else {
-        for (uint32_t k = 0; k < nlinks; k++) {
-            slots[k] = w->links[k].slot;
-            if (!slots[k] || slots[k] > NT_OBJS) { bad = 1; break; }
-        }
-    }
-    meta_unlock();
-    if (bad) return;
-
-    uint32_t wb[NT_BUCKETS], wnb = 0;
-    for (uint32_t k = 0; k < nlinks; k++) bucket_insert(wb, &wnb, bucket_idx(slots[k]));
-    buckets_lock(wb, wnb);
-    meta_lock();
-    int match = w->used && w->pid == dead_pid && w->nlinks == nlinks;
-    for (uint32_t k = 0; k < nlinks && match; k++) {
-        if (w->links[k].slot != slots[k]) match = 0;
-    }
-    if (match) waiter_unlink_and_free_meta_held(wi);
-    meta_unlock();
-    buckets_unlock(wb, wnb);
+    return (uint32_t)(w - g_nt->w) * NT_ENTS + pos + 1;
 }
 
-/* Reap every waiter owned by a confirmed-dead PID in one pass (ZERO locks held). */
-static void reap_dead_pid(int32_t dead_pid)
+static void ent_queue(struct nt_obj *o, struct nt_list *l, struct nt_waiter *w, uint32_t pos, uint32_t slot)
 {
-    nt_pid_cache_drop(dead_pid);
-    for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
-        meta_lock();
-        struct nt_waiter *w = waiter(wi);
-        int match = w->used && w->pid == dead_pid;
-        meta_unlock();
-        if (match) reap_dead_waiter(wi, dead_pid);
-    }
+    uint32_t n = ent_number(w, pos);
+    struct nt_ent *e = &w->e[pos];
+    e->next = 0;
+    e->prev = l->tail;
+    if (l->tail) ent(l->tail)->next = n;
+    else l->head = n;
+    l->tail = n;
+    __atomic_store_n(&e->slot, slot, __ATOMIC_RELEASE);
+    o->nwait++;
+    o->refs++;
+    if (l == &o->all) atomic_fetch_add(&o->nall, 1);
 }
 
-/* Scan for dead waiters across the table when waiter_alloc_locked() runs out of slots (ZERO locks held). */
-static void reap_dead_waiters_unlocked(void)
+/* Returns whether the object lost its last reference: the caller reaps it once unlocked. */
+static int ent_unqueue(struct nt_obj *o, struct nt_list *l, struct nt_ent *e)
 {
-    int32_t me = nt_mypid();
-    for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
-        meta_lock();
-        struct nt_waiter *w = waiter(wi);
-        int used = w->used;
-        int32_t pid = w->pid;
-        meta_unlock();
-        if (used && pid && pid != me && kill((pid_t)pid, 0) < 0 && errno == ESRCH)
-            reap_dead_pid(pid);
-    }
+    if (e->prev) ent(e->prev)->next = e->next;
+    else l->head = e->next;
+    if (e->next) ent(e->next)->prev = e->prev;
+    else l->tail = e->prev;
+    __atomic_store_n(&e->slot, 0, __ATOMIC_RELEASE);
+    o->nwait--;
+    if (l == &o->all) atomic_fetch_sub(&o->nall, 1);
+    return o->refs && !--o->refs;
 }
 
-/* Wake WAIT_ALL waiters referencing `s` when all their objects are signaled (caller holds all needed buckets). */
-static void wake_all_on_obj(uint32_t s, uint32_t *wake_slots, int *nwake)
-{
-    struct nt_obj *o = obj(s);
-    for (uint32_t lid = o->wait_head; lid && o->nwait_all;) {
-        struct nt_wlink *l = link_ptr(lid);
-        uint32_t next_lid = l->next;
-        if (!(l->flags & NT_WLINK_ALL)) { lid = next_lid; continue; }
-        uint32_t wi = link_wi(lid);
-        struct nt_waiter *w = waiter(wi);
-        if (atomic_load_explicit(&w->done, memory_order_relaxed)) { lid = next_lid; continue; }
-        int was[NT_MAX_WAIT];
-        uint32_t n_entered = 0;
-        int ok = w->count > 0;
-        for (uint32_t i = 0; i < w->count; i++) {
-            struct nt_obj *oi = obj(w->obj[i]);
-            was[i] = ev_slow_enter(oi);
-            n_entered = i + 1;
-            if (!is_signaled(oi, w->owner)) { ok = 0; break; }
-        }
-        if (ok) {
-            uint32_t z = 0;
-            if (atomic_compare_exchange_strong_explicit(&w->done, &z, 1,
-                                                        memory_order_acq_rel, memory_order_relaxed)) {
-                int32_t err = 0;
-                for (uint32_t i = 0; i < w->count; i++)
-                    acquire(obj(w->obj[i]), w->owner, &err);
-                w->index = 0;
-                w->err = err;
-                if (sig_shared_sleeper_mark(w->sleeper)) {
-                    if (*nwake < 64) wake_slots[(*nwake)++] = w->sleeper;
-                    else sig_shared_sleeper_kick(w->sleeper);
-                }
-            }
-        }
-        for (uint32_t j = 0; j < n_entered; j++)
-            if (!was[j]) ev_slow_exit(obj(w->obj[j]));
-        lid = next_lid;
-    }
-}
+/* ---- wakes -------------------------------------------------------------------------------------- */
 
-/* Wake WAIT_ANY / alert waiters on `o`. Caller holds bucket(s) and ev_slow_enter(o). */
-static void wake_any_on_obj(uint32_t s, uint32_t *wake_slots, int *nwake)
+/* try_wake_any_obj: hand o to the WAIT_ANY waiters (and alerts) it satisfies, oldest first. o locked. */
+static void wake_any(struct nt_obj *o, struct sig_kicks *k)
 {
-    struct nt_obj *o = obj(s);
-    uint32_t t = atomic_load_explicit(&o->type, memory_order_relaxed);
-    for (uint32_t lid = o->wait_head; lid;) {
-        if (t == NT_EVENT && !o->b) break;
-        if (t == NT_SEM && !o->a) break;
-        struct nt_wlink *l = link_ptr(lid);
-        uint32_t next_lid = l->next;
-        if ((l->flags & NT_WLINK_ALL) && !(l->flags & NT_WLINK_ALERT)) { lid = next_lid; continue; }
-        uint32_t wi = link_wi(lid);
-        struct nt_waiter *w = waiter(wi);
-        if (atomic_load_explicit(&w->done, memory_order_relaxed) || !is_signaled(o, w->owner)) {
-            lid = next_lid;
+    for (uint32_t n = o->any.head, next; n; n = next) {
+        uint32_t pos;
+        struct nt_waiter *w = ent_waiter(n, &pos);
+        next = w->e[pos].next;
+        if (!is_signaled(o, w->owner)) {
+            if (o->type != NT_MUTEX) break; /* a mutex may still be free to its owner */
             continue;
         }
-        uint32_t z = 0;
-        if (atomic_compare_exchange_strong_explicit(&w->done, &z, 1,
-                                                    memory_order_acq_rel, memory_order_relaxed)) {
-            int32_t err = 0;
-            acquire(o, w->owner, &err);
-            w->index = (l->flags & NT_WLINK_ALL) ? w->count : l->pos;
-            w->err = err;
-            if (sig_shared_sleeper_mark(w->sleeper)) {
-                if (*nwake < 64) wake_slots[(*nwake)++] = w->sleeper;
-                else sig_shared_sleeper_kick(w->sleeper);
-            }
-        }
-        lid = next_lid;
+        if (waiter_dead(w)) { (void)ent_unqueue(o, &o->any, &w->e[pos]); continue; }
+        if (!give(w, pos == NT_MAX_WAIT ? w->count : pos, k)) continue;
+        acquire(o, w->owner, &w->err);
     }
 }
 
-/* A wait that can be satisfied now (no waiter queued yet): 1 with index and err, else 0. */
-static int try_now(int all, const uint32_t *s, uint32_t count, uint32_t alert, uint32_t owner, uint32_t *index,
-                   int32_t *err)
+/* try_wake_all_obj: o changed; the WAIT_ALL waiters that name it take all their objects at once, if they can.
+ * wait_all_lock and o locked. */
+static void wake_all(struct nt_obj *o, struct sig_kicks *k)
 {
-    if (all) {
-        int ok = count > 0;
-        for (uint32_t i = 0; ok && i < count; i++) ok = is_signaled(obj(s[i]), owner);
-        if (ok) {
-            for (uint32_t i = 0; i < count; i++) acquire(obj(s[i]), owner, err);
-            *index = 0;
-            return 1;
+    for (uint32_t n = o->all.head, next; n; n = next) {
+        uint32_t pos;
+        struct nt_waiter *w = ent_waiter(n, &pos);
+        next = w->e[pos].next;
+        struct nt_obj *p[NT_MAX_WAIT];
+        uint32_t m = 0;
+        int ok = 1, dead = 0;
+        for (uint32_t i = 0; ok && i < w->count; i++) {
+            uint32_t s = w->e[i].slot;
+            if (!s) { ok = 0; break; } /* being queued or unqueued: not while wait_all_lock is held, but for the dead */
+            struct nt_obj *q = obj(s);
+            if (q != o) { obj_lock(q); p[m++] = q; }
+            ok = is_signaled(q, w->owner);
         }
-    } else {
-        for (uint32_t i = 0; i < count; i++)
-            if (is_signaled(obj(s[i]), owner)) { acquire(obj(s[i]), owner, err); *index = i; return 1; }
+        if (ok && (dead = waiter_dead(w))) ok = 0;
+        if (ok && give(w, 0, k))
+            for (uint32_t i = 0; i < w->count; i++) acquire(obj(w->e[i].slot), w->owner, &w->err);
+        while (m) obj_unlock(p[--m]);
+        if (dead) (void)ent_unqueue(o, &o->all, &w->e[pos]);
     }
-    if (alert && is_signaled(obj(alert), owner)) { acquire(obj(alert), owner, err); *index = count; return 1; }
-    return 0;
+}
+
+/* Locks the object for a change that may satisfy waits: returns whether wait_all_lock was taken too. */
+static int change_begin(struct nt_obj *o)
+{
+    int all = atomic_load(&o->nall) != 0;
+    for (;;) {
+        if (all) all_lock();
+        obj_lock(o);
+        if (all || !atomic_load(&o->nall)) return all;
+        obj_unlock(o);
+        all = 1;
+    }
+}
+
+static void change_wake(struct nt_obj *o, int all, struct sig_kicks *k)
+{
+    if (!o->nwait) return;
+    if (all) wake_all(o, k);
+    wake_any(o, k);
+}
+
+static void change_end(struct nt_obj *o, int all, struct sig_kicks *k)
+{
+    obj_unlock(o);
+    if (all) all_unlock();
+    sig_kicks_run(k);
 }
 
 /* ---- guest descriptors -------------------------------------------------------------------------- */
@@ -759,7 +526,7 @@ static lkd_fdobj *file_new(uint32_t slot, uint32_t gen, uint64_t ino, int anchor
     if (!f) return NULL;
     f->slot = slot;
     f->gen = gen;
-    f->pid = nt_mypid();
+    f->pid = getpid();
     f->anchor = anchor;
     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_DEV, dev ? &g_dev_ops : &g_obj_ops, -1, LX_O_RDWR, f);
     if (!o) { free(f); return NULL; }
@@ -773,20 +540,19 @@ static lkd_fdobj *file_new(uint32_t slot, uint32_t gen, uint64_t ino, int anchor
     return o;
 }
 
-/* Slot and generation behind guest fd `fd` when it is an ntsync object (not a device). */
-static int fd_object(lkd_task *t, int fd, uint32_t *slot, uint32_t *gen)
+/* The slot and generation behind each ntsync descriptor fds[i], and whether the last one is the device. Without a
+ * reference on the descriptor's object, whose counter every thread that waits would change (they share the device's
+ * descriptor). */
+struct fd_op { uint32_t *slot, *gen; int dev; };
+static int peek_op(lkd_fdobj *o, unsigned i, void *arg)
 {
-    lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
-    if (!o) return -LX_EINVAL;
-    int r = -LX_EINVAL;
-    if (o->ops == &g_obj_ops) {
-        struct nt_file *f = o->priv;
-        *slot = f->slot;
-        *gen = f->gen;
-        r = 0;
-    }
-    lkd_fdobj_put(o);
-    return r;
+    struct fd_op *f = arg;
+    if (o->ops != &g_obj_ops && o->ops != &g_dev_ops) return -LX_ENOTTY;
+    const struct nt_file *nf = o->priv;
+    f->slot[i] = nf->slot;
+    f->gen[i] = nf->gen;
+    f->dev = o->ops == &g_dev_ops;
+    return 0;
 }
 
 static void nt_release(lkd_fdobj *o)
@@ -799,22 +565,7 @@ static void nt_release(lkd_fdobj *o)
     if (f->prev) f->prev->next = f->next;
     else if (g_files == f) g_files = f->next;
     if (f->next) f->next->prev = f->prev;
-    if (f->pid == nt_mypid() && nt_map()) {
-        if (o->ops == &g_dev_ops) {
-            meta_lock();
-            if (f->slot && f->slot <= NT_OBJS &&
-                atomic_load_explicit(&obj(f->slot)->gen, memory_order_relaxed) == f->gen)
-                slot_put_locked(f->slot);
-            meta_unlock();
-        } else if (f->slot && f->slot <= NT_OBJS) {
-            bucket_lock(f->slot);
-            meta_lock();
-            if (atomic_load_explicit(&obj(f->slot)->gen, memory_order_relaxed) == f->gen)
-                slot_put_locked(f->slot);
-            meta_unlock();
-            bucket_unlock(f->slot);
-        }
-    }
+    if (f->pid == getpid() && nt_map()) slot_put_gen(f->slot, f->gen);
     pthread_mutex_unlock(&g_files_lock);
     close(f->anchor);
     free(f);
@@ -845,46 +596,27 @@ static int nt_fstat(lkd_task *t, lkd_fdobj *o, struct lx_stat *out)
 
 /* ---- device ioctls ------------------------------------------------------------------------------ */
 
-static int64_t create(lkd_task *t, struct nt_file *dev, uint32_t type, uint32_t a, uint32_t b, uint32_t c)
+static int64_t create(lkd_task *t, uint32_t dev, uint32_t dgen, uint32_t type, uint32_t a, uint32_t b, uint32_t c)
 {
     uint64_t ino;
     int anchor = anchor_new(&ino);
     if (anchor < 0) return anchor;
-    uint32_t s = slot_reserve(ino);
-    if (!s) { close(anchor); return -LX_ENOMEM; }
-    bucket_lock(s);
-    meta_lock();
-    if (!live(dev->slot, dev->gen, NT_DEV)) {
-        struct nt_obj *o = obj(s);
-        o->next_free = g_nt->free_head;
-        g_nt->free_head = s;
-        meta_unlock();
-        bucket_unlock(s);
-        close(anchor);
-        return -LX_EINVAL;
+    uint32_t s = 0, gen = 0;
+    int64_t ret = 0;
+    table_lock();
+    struct nt_obj *d = live(dev, dgen, NT_DEV);
+    if (!d) ret = -LX_EINVAL;
+    else if (!(s = slot_alloc(type, ino, dev, a, b, c, &gen))) ret = -LX_ENOMEM;
+    else {
+        obj_lock(d);
+        d->refs++;
+        obj_unlock(d);
     }
-    struct nt_obj *o = obj(s);
-    o->refs = 1;
-    o->ino = ino;
-    atomic_store_explicit(&o->dev, dev->slot, memory_order_relaxed);
-    obj(dev->slot)->refs++;
-    o->a = a;
-    o->b = b;
-    o->c = c;
-    if (type == NT_EVENT)
-        atomic_store_explicit(&o->ev_word, ev_pack(o), memory_order_release);
-    hash_put(ino, s);
-    uint32_t gen = atomic_load_explicit(&o->gen, memory_order_relaxed);
-    atomic_store_explicit(&o->type, type, memory_order_release);
-    meta_unlock();
-    bucket_unlock(s);
+    table_unlock();
+    if (ret) { close(anchor); return ret; }
     lkd_fdobj *f = file_new(s, gen, ino, anchor, 0);
     if (!f) {
-        bucket_lock(s);
-        meta_lock();
-        if (atomic_load_explicit(&obj(s)->gen, memory_order_relaxed) == gen) slot_put_locked(s);
-        meta_unlock();
-        bucket_unlock(s);
+        slot_put_gen(s, gen);
         close(anchor);
         return -LX_ENOMEM;
     }
@@ -893,283 +625,171 @@ static int64_t create(lkd_task *t, struct nt_file *dev, uint32_t type, uint32_t 
     return fd;
 }
 
-/* Lock-free fast path for single-object WAIT_ANY on an uncontended NT_EVENT (nwait == 0). */
-static int try_fast_wait_event(uint32_t s, uint32_t gen, uint32_t dev_slot, uint32_t dev_gen)
+/* Object i of a wait if it is signaled: 1 acquired, 0 not, -LX_EINVAL gone. */
+static int try_one(uint32_t s, uint32_t gen, uint32_t owner, int32_t *err)
 {
-    if (wait_all_active()) return 0;
-    if (!s || s > NT_OBJS || !dev_slot || dev_slot > NT_OBJS) return 0;
-    struct nt_obj *d = obj(dev_slot);
-    if (atomic_load_explicit(&d->type, memory_order_acquire) != NT_DEV ||
-        atomic_load_explicit(&d->gen, memory_order_acquire) != dev_gen)
-        return 0;
     struct nt_obj *o = obj(s);
-    for (int tries = 0; tries < 8; tries++) {
-        uint64_t cur = atomic_load_explicit(&o->ev_word, memory_order_acquire);
-        if ((uint32_t)(cur >> EV_GEN_SHIFT) != gen || !(cur & EV_IS_EVENT)) return 0;
-        if (cur & (EV_SLOW_LOCK | EV_NWAIT_MASK)) return 0;
-        if (!(cur & EV_SIGNALED)) return 0;
-        if (atomic_load_explicit(&o->dev, memory_order_relaxed) != dev_slot) return 0;
-        if (cur & EV_MANUAL) {
-            atomic_thread_fence(memory_order_seq_cst);
-            if (!wait_all_active() && atomic_load_explicit(&o->ev_word, memory_order_acquire) == cur)
-                return 1;
-            continue;
-        }
-        uint64_t next = cur & ~EV_SIGNALED;
-        if (atomic_compare_exchange_strong_explicit(&o->ev_word, &cur, next,
-                                                    memory_order_seq_cst, memory_order_acquire))
-            return 1;
+    if (!is_signaled(o, owner)) return 0; /* seen without the lock: a moment when it was not */
+    obj_lock(o);
+    int r = 0;
+    if (!live(s, gen, 0)) r = -LX_EINVAL;
+    else if (is_signaled(o, owner)) {
+        acquire(o, owner, err);
+        r = 1;
     }
-    return 0;
+    obj_unlock(o);
+    return r;
 }
 
-struct nt_uslot {
-    uint32_t slot;
-    uint32_t pos;
-    uint32_t flags;
-};
-
-static int validate_wait_set(const struct nt_file *dev, const uint32_t *s, const uint32_t *gen,
-                             uint32_t count, uint32_t alert, uint32_t agen, int all)
+/* The entries a wait queued, off their objects. */
+static void unqueue_wait(struct nt_waiter *w, int all)
 {
-    for (uint32_t i = 0; i < count; i++) {
-        struct nt_obj *o = live(s[i], gen[i], 0);
-        if (!o || atomic_load_explicit(&o->dev, memory_order_relaxed) != dev->slot) return -LX_EINVAL;
-        for (uint32_t j = 0; all && j < i; j++)
-            if (s[j] == s[i]) return -LX_EINVAL; /* WAIT_ALL names each object once */
+    if (all) all_lock();
+    for (uint32_t i = 0; i < NT_ENTS; i++) {
+        if (i == w->count && i < NT_MAX_WAIT) i = NT_MAX_WAIT; /* the entries in use: 0 to count - 1, and the alert */
+        struct nt_ent *e = &w->e[i];
+        uint32_t s = ld(&e->slot);
+        if (!s) continue;
+        struct nt_obj *o = obj(s);
+        obj_lock(o);
+        uint32_t gen = o->gen;
+        int gone = e->slot ? ent_unqueue(o, all && i < NT_MAX_WAIT ? &o->all : &o->any, e) : 0;
+        obj_unlock(o);
+        if (gone) slot_reap(s, gen); /* table_lock comes after wait_all_lock */
     }
-    if (alert) {
-        struct nt_obj *ao = live(alert, agen, NT_EVENT);
-        if (!ao || atomic_load_explicit(&ao->dev, memory_order_relaxed) != dev->slot) return -LX_EINVAL;
-    }
-    if (!live(dev->slot, dev->gen, NT_DEV)) return -LX_EINVAL;
-    return 0;
+    if (all) all_unlock();
 }
 
-static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all)
+static int64_t wait_objs(lkd_task *t, uint32_t dev, uint32_t dgen, uint64_t arg, int all)
 {
     struct nt_wait_args a;
     if (lkd_user_read(arg, &a, sizeof a) < 0) return -LX_EFAULT;
     if (a.count > NT_MAX_WAIT || a.pad || (a.flags & ~NT_WAIT_REALTIME)) return -LX_EINVAL;
-    uint32_t fds[NT_MAX_WAIT], s[NT_MAX_WAIT], gen[NT_MAX_WAIT], alert = 0, agen = 0;
-    if (a.count && lkd_user_read(a.objs, fds, a.count * sizeof fds[0]) < 0) return -LX_EFAULT;
-    for (uint32_t i = 0; i < a.count; i++)
-        if (fd_object(t, (int)fds[i], &s[i], &gen[i]) < 0) return -LX_EINVAL;
-    if (a.alert && fd_object(t, (int)a.alert, &alert, &agen) < 0) return -LX_EINVAL;
-
-    if (!all && a.count == 1) {
-        int alert_ok = 1;
-        if (alert) {
-            struct nt_obj *ao = (alert <= NT_OBJS) ? obj(alert) : NULL;
-            uint64_t aw = ao ? atomic_load_explicit(&ao->ev_word, memory_order_acquire) : 0;
-            alert_ok = ao && (uint32_t)(aw >> EV_GEN_SHIFT) == agen && (aw & EV_IS_EVENT) &&
-                       atomic_load_explicit(&ao->dev, memory_order_relaxed) == dev->slot;
-        }
-        if (alert_ok && try_fast_wait_event(s[0], gen[0], dev->slot, dev->gen)) {
-            uint32_t index = 0;
-            if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
-            return 0;
-        }
+    int fds[NT_ENTS];
+    uint32_t s[NT_ENTS], gen[NT_ENTS], n = a.count;
+    if (n && lkd_user_read(a.objs, fds, n * sizeof fds[0]) < 0) return -LX_EFAULT;
+    if (a.alert) fds[n++] = (int)a.alert;
+    struct fd_op f = { s, gen, 0 };
+    if (lkd_fd_peek(t, fds, n, peek_op, &f)) return -LX_EINVAL;
+    for (uint32_t i = 0; i < n; i++) { /* live() refuses a device */
+        struct nt_obj *o = live(s[i], gen[i], i == a.count ? NT_EVENT : 0);
+        if (!o || ld(&o->dev) != dev) return -LX_EINVAL;
+        for (uint32_t j = 0; all && i < a.count && j < i; j++)
+            if (s[j] == s[i]) return -LX_EINVAL; /* WAIT_ALL names each object once */
     }
-
-    int64_t deadline = -1;
-    if (a.timeout != UINT64_MAX) {
-        int64_t now = lkd_guest_clock_ns((a.flags & NT_WAIT_REALTIME) ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
-        int64_t left = a.timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)a.timeout - now;
-        if (left < 0) left = 0;
-        deadline = left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
-    }
-
-    /* Deduplicate slots and sort distinct bucket indices (1-2 buckets for single+alert, <=64 total). */
-    struct nt_uslot us[NT_LINKS_PER_W];
-    uint32_t nu = 0;
-    uint32_t b[NT_BUCKETS], nb = 0;
-    for (uint32_t i = 0; i < a.count; i++) {
-        uint32_t found = nu;
-        for (uint32_t k = 0; k < nu; k++)
-            if (us[k].slot == s[i]) { found = k; break; }
-        if (found == nu) {
-            us[nu].slot = s[i];
-            us[nu].pos = i;
-            us[nu].flags = all ? NT_WLINK_ALL : 0u;
-            nu++;
-            bucket_insert(b, &nb, bucket_idx(s[i]));
-        }
-    }
-    if (alert) {
-        uint32_t found = nu;
-        for (uint32_t k = 0; k < nu; k++)
-            if (us[k].slot == alert) { found = k; break; }
-        if (found < nu) {
-            us[found].flags |= NT_WLINK_ALERT;
-        } else {
-            us[nu].slot = alert;
-            us[nu].pos = a.count;
-            us[nu].flags = NT_WLINK_ALERT;
-            nu++;
-            bucket_insert(b, &nb, bucket_idx(alert));
-        }
-    }
+    if (!live(dev, dgen, NT_DEV)) return -LX_EINVAL;
 
     uint32_t index = 0;
     int32_t err = 0;
-    int was[NT_LINKS_PER_W];
-
-    /* Pass 1: try immediate satisfaction / timeout without allocating a shared sleeper. */
-    buckets_lock(b, nb);
-    int ret = validate_wait_set(dev, s, gen, a.count, alert, agen, all);
-    if (ret) { buckets_unlock(b, nb); return ret; }
-    for (uint32_t k = 0; k < nu; k++) was[k] = ev_slow_enter(obj(us[k].slot));
-    if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
-        for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-        buckets_unlock(b, nb);
-        if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
-        return err;
+    int r = 0;
+    if (!all) /* in order, then the alert */
+        for (uint32_t i = 0; i < n && !r; i++)
+            if ((r = try_one(s[i], gen[i], a.owner, &err)) > 0) index = i;
+    if (r < 0) return r;
+    int64_t deadline = -1;
+    if (!r && a.timeout != UINT64_MAX) {
+        int64_t now = lkd_guest_clock_ns((a.flags & NT_WAIT_REALTIME) ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
+        int64_t left = a.timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)a.timeout - now;
+        if (left < 0) left = 0;
+        if (!left && !all) return -LX_ETIMEDOUT; /* a poll: nothing to queue */
+        deadline = left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
     }
-    if (deadline >= 0 && lkd_host_mono_ns() >= deadline) {
-        for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-        buckets_unlock(b, nb);
-        return -LX_ETIMEDOUT;
-    }
-    for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-    buckets_unlock(b, nb);
-
-    /* Pass 2: blocking path — allocate shared sleeper, re-check under sorted buckets, link & sleep. */
-    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
-    if (!sl) return -LX_ENOMEM;
-
-    uint32_t wi = 0;
-    for (int reap_try = 0; reap_try < 2; reap_try++) {
-        buckets_lock(b, nb);
-        ret = validate_wait_set(dev, s, gen, a.count, alert, agen, all);
-        if (ret) { buckets_unlock(b, nb); sig_shared_sleeper_put(sl); return ret; }
-        for (uint32_t k = 0; k < nu; k++) was[k] = ev_slow_enter(obj(us[k].slot));
-        if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
-            for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-            buckets_unlock(b, nb);
-            sig_shared_sleeper_put(sl);
-            if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
-            return err;
-        }
-        if (deadline >= 0 && lkd_host_mono_ns() >= deadline) {
-            for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-            buckets_unlock(b, nb);
-            sig_shared_sleeper_put(sl);
-            return -LX_ETIMEDOUT;
-        }
-        meta_lock();
-        wi = waiter_alloc_locked();
-        if (wi) {
-            struct nt_waiter *w = waiter(wi);
-            w->all = (uint32_t)all;
-            w->count = a.count;
-            w->alert = alert;
-            w->owner = a.owner;
-            w->pid = nt_mypid();
-            w->sleeper = sig_shared_sleeper_index(sl);
-            for (uint32_t i = 0; i < a.count; i++) w->obj[i] = s[i];
-            for (uint32_t k = 0; k < nu; k++) {
-                struct nt_wlink *lk = &w->links[k];
-                lk->slot = us[k].slot;
-                lk->pos = us[k].pos;
-                lk->flags = us[k].flags;
-                lk->prev = lk->next = 0;
-                wlink_append(us[k].slot, link_id(wi, k));
-                struct nt_obj *ok = obj(us[k].slot);
-                ok->nwait++;
-                ok->refs++;
-                if (lk->flags & NT_WLINK_ALL) ok->nwait_all++;
+    if (!r) {
+        struct nt_waiter *w = waiter_of(t);
+        if (!w) return -LX_ENOMEM;
+        sig_shared_sleeper_rearm(&w->s);
+        w->count = a.count;
+        w->owner = a.owner;
+        w->err = 0;
+        int gone = 0;
+        if (all) {
+            struct nt_obj *p[NT_ENTS];
+            uint32_t m = 0;
+            int queued = 0;
+            all_lock();
+            for (uint32_t i = 0; i < n; i++) {
+                int dup = 0;
+                for (uint32_t j = 0; j < i; j++) dup |= s[j] == s[i]; /* the alert may be one of the objects */
+                if (!dup) obj_lock(p[m++] = obj(s[i]));
             }
-            w->nlinks = nu;
-            meta_unlock();
-            break;
+            int ok = a.count > 0;
+            for (uint32_t i = 0; i < n; i++) {
+                if (!live(s[i], gen[i], 0)) gone = 1;
+                else if (i < a.count && !is_signaled(obj(s[i]), a.owner)) ok = 0;
+            }
+            if (!gone && ok) {
+                for (uint32_t i = 0; i < a.count; i++) acquire(obj(s[i]), a.owner, &err);
+                r = 1;
+            } else if (!gone && a.alert && is_signaled(obj(s[a.count]), a.owner)) {
+                acquire(obj(s[a.count]), a.owner, &err);
+                index = a.count;
+                r = 1;
+            } else if (!gone && !(deadline >= 0 && lkd_host_mono_ns() >= deadline)) {
+                for (uint32_t i = 0; i < a.count; i++) ent_queue(obj(s[i]), &obj(s[i])->all, w, i, s[i]);
+                if (a.alert) ent_queue(obj(s[a.count]), &obj(s[a.count])->any, w, NT_MAX_WAIT, s[a.count]);
+                queued = 1;
+            }
+            while (m) obj_unlock(p[--m]);
+            all_unlock();
+            if (gone) return -LX_EINVAL;
+            if (!queued && !r) return -LX_ETIMEDOUT;
+        } else {
+            for (uint32_t i = 0; i < n; i++) {
+                struct nt_obj *o = obj(s[i]);
+                /* this thread's word is not asleep: nothing to kick, but others may be */
+                struct sig_kicks k;
+                k.n = 0;
+                obj_lock(o);
+                int ok = live(s[i], gen[i], 0) != NULL;
+                if (ok) {
+                    ent_queue(o, &o->any, w, i < a.count ? i : NT_MAX_WAIT, s[i]);
+                    if (is_signaled(o, w->owner)) wake_any(o, &k);
+                }
+                obj_unlock(o);
+                sig_kicks_run(&k);
+                if (!ok) { gone = 1; break; }
+                if ((uint32_t)atomic_load(&w->s.word)) break;
+            }
         }
-        meta_unlock();
-        for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-        buckets_unlock(b, nb);
-        if (reap_try == 0) reap_dead_waiters_unlocked();
+        if (!r) {
+            int sr = gone ? 0 : sig_shared_sleep(t, &w->s, deadline);
+            /* From here nothing is acquired for this wait any more, unless it was already. */
+            int won = sr != 1 && sig_sleeper_give(&w->s, NT_CLOSED) >= 0;
+            unqueue_wait(w, all);
+            if (won) return gone ? -LX_EINVAL : sr < 0 ? -LX_ERESTARTSYS : -LX_ETIMEDOUT;
+            index = (uint32_t)atomic_load(&w->s.word) - 1;
+            err = w->err; /* written under a lock unqueue_wait took after the giver released it */
+        }
     }
-    if (!wi) { sig_shared_sleeper_put(sl); return -LX_ENOMEM; }
-
-    struct nt_waiter *w = waiter(wi);
-    for (uint32_t k = 0; k < nu; k++) if (!was[k]) ev_slow_exit(obj(us[k].slot));
-    buckets_unlock(b, nb);
-
-    int r = sig_shared_sleep(t, sl, deadline);
-
-    buckets_lock(b, nb);
-    for (uint32_t k = 0; k < nu; k++) was[k] = ev_slow_enter(obj(us[k].slot));
-    int done = atomic_load_explicit(&w->done, memory_order_acquire) != 0;
-    if (done) { index = w->index; err = w->err; }
-    waiter_unlink_and_free_locked(wi);
-    for (uint32_t k = 0; k < nu; k++) {
-        struct nt_obj *ok = obj(us[k].slot);
-        if (!was[k] && atomic_load_explicit(&ok->type, memory_order_relaxed) == NT_EVENT && ok->refs > 0)
-            ev_slow_exit(ok);
-    }
-    buckets_unlock(b, nb);
-    sig_shared_sleeper_put(sl);
-    if (!done) return r < 0 ? -LX_ERESTARTSYS : -LX_ETIMEDOUT;
     if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
     return err;
 }
 
-static int64_t dev_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+static int64_t dev_op(lkd_task *t, uint32_t dev, uint32_t dgen, uint32_t cmd, uint64_t arg)
 {
-    struct nt_file *dev = fo->priv;
     uint32_t v[2];
     switch (cmd) {
     case NTSYNC_IOC_CREATE_SEM:
         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
         if (v[0] > v[1]) return -LX_EINVAL;
-        return create(t, dev, NT_SEM, v[0], v[1], 0);
+        return create(t, dev, dgen, NT_SEM, v[0], v[1], 0);
     case NTSYNC_IOC_CREATE_MUTEX:
         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
         if (!v[0] != !v[1]) return -LX_EINVAL;
-        return create(t, dev, NT_MUTEX, v[0], v[1], 0);
+        return create(t, dev, dgen, NT_MUTEX, v[0], v[1], 0);
     case NTSYNC_IOC_CREATE_EVENT:
         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
-        return create(t, dev, NT_EVENT, !!v[0], !!v[1], 0);
-    case NTSYNC_IOC_WAIT_ANY: return wait_objs(t, dev, arg, 0);
-    case NTSYNC_IOC_WAIT_ALL: return wait_objs(t, dev, arg, 1);
+        return create(t, dev, dgen, NT_EVENT, !!v[0], !!v[1], 0);
+    case NTSYNC_IOC_WAIT_ANY: return wait_objs(t, dev, dgen, arg, 0);
+    case NTSYNC_IOC_WAIT_ALL: return wait_objs(t, dev, dgen, arg, 1);
     }
     return -LX_ENOTTY;
 }
 
 /* ---- object ioctls ------------------------------------------------------------------------------ */
 
-static int try_fast_event_set_reset(struct nt_file *f, int set, uint32_t *prev_out)
+static int64_t obj_op(uint32_t slot, uint32_t gen, uint32_t cmd, uint64_t arg)
 {
-    if (wait_all_active()) return 0;
-    if (!f->slot || f->slot > NT_OBJS) return 0;
-    struct nt_obj *o = obj(f->slot);
-    for (int tries = 0; tries < 8; tries++) {
-        uint64_t cur = atomic_load_explicit(&o->ev_word, memory_order_acquire);
-        if ((uint32_t)(cur >> EV_GEN_SHIFT) != f->gen || !(cur & EV_IS_EVENT)) return 0;
-        if (cur & (EV_SLOW_LOCK | EV_NWAIT_MASK)) return 0;
-        uint32_t was = (cur & EV_SIGNALED) ? 1u : 0u;
-        if ((uint32_t)(set != 0) == was) {
-            atomic_thread_fence(memory_order_seq_cst);
-            if (!wait_all_active() && atomic_load_explicit(&o->ev_word, memory_order_acquire) == cur) {
-                *prev_out = was;
-                return 1;
-            }
-            continue;
-        }
-        uint64_t next = set ? (cur | EV_SIGNALED) : (cur & ~EV_SIGNALED);
-        if (atomic_compare_exchange_strong_explicit(&o->ev_word, &cur, next,
-                                                    memory_order_seq_cst, memory_order_acquire)) {
-            *prev_out = was;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
-{
-    (void)t;
-    struct nt_file *f = fo->priv;
     uint32_t type = 0, v[2] = { 0, 0 }, out[2];
     int nout = 0;
     switch (cmd) {
@@ -1179,168 +799,82 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
     case NTSYNC_IOC_EVENT_READ: type = NT_EVENT; break;
     default: return -LX_ENOTTY;
     }
-
-    if (cmd == NTSYNC_IOC_EVENT_SET || cmd == NTSYNC_IOC_EVENT_RESET) {
-        uint32_t prev = 0;
-        if (try_fast_event_set_reset(f, cmd == NTSYNC_IOC_EVENT_SET, &prev)) {
-            if (lkd_user_write(arg, &prev, 4) < 0) return -LX_EFAULT;
-            return 0;
-        }
-    }
-
     if (cmd == NTSYNC_IOC_SEM_RELEASE || cmd == NTSYNC_IOC_MUTEX_KILL) {
         if (lkd_user_read(arg, v, 4) < 0) return -LX_EFAULT;
     } else if (cmd == NTSYNC_IOC_MUTEX_UNLOCK) {
         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
     }
     if ((cmd == NTSYNC_IOC_MUTEX_UNLOCK || cmd == NTSYNC_IOC_MUTEX_KILL) && !v[0]) return -LX_EINVAL; /* owner 0 */
-
-    int may_wake = (cmd == NTSYNC_IOC_SEM_RELEASE || cmd == NTSYNC_IOC_MUTEX_UNLOCK ||
-                    cmd == NTSYNC_IOC_MUTEX_KILL || cmd == NTSYNC_IOC_EVENT_SET ||
-                    cmd == NTSYNC_IOC_EVENT_PULSE);
-    uint32_t held_b[NT_BUCKETS];
-    uint32_t nheld = 1;
-    held_b[0] = bucket_idx(f->slot);
-
-    int32_t verified_pids[NT_VERIFIED_PIDS];
-    int nverified = 0;
-    int32_t me = nt_mypid();
+    if (!live(slot, gen, type)) return -LX_EINVAL;
+    struct nt_obj *o = obj(slot);
+    struct sig_kicks k;
+    k.n = 0;
     int64_t ret = 0;
-    uint32_t wake_slots[64];
-    int nwake = 0;
-
-    for (int tries = 0;; tries++) {
-        buckets_lock(held_b, nheld);
-        struct nt_obj *o = live(f->slot, f->gen, type);
-        if (!o) { buckets_unlock(held_b, nheld); return -LX_EINVAL; }
-
-        if (may_wake && o->nwait > 0) {
-            int32_t probes[8];
-            int nprobes = 0;
-            uint32_t need_b[NT_BUCKETS], nneed = nheld;
-            memcpy(need_b, held_b, nheld * sizeof held_b[0]);
-            int expanded = 0;
-            int allow_live_cache = (type == NT_EVENT && o->a != 0);
-            uint32_t now_tick = allow_live_cache ? nt_now_tick() : 0;
-
-            for (uint32_t lid = o->wait_head; lid; lid = link_ptr(lid)->next) {
-                struct nt_wlink *l = link_ptr(lid);
-                uint32_t wi = link_wi(lid);
-                struct nt_waiter *w = waiter(wi);
-                int32_t wpid = w->pid;
-                int use_cache = allow_live_cache && !(l->flags & NT_WLINK_ALL);
-                if (wpid && wpid != me && nprobes < 8 && nverified < NT_VERIFIED_PIDS &&
-                    !(use_cache && nt_pid_cached_alive(wpid, now_tick))) {
-                    int seen = 0;
-                    for (int i = 0; i < nverified && !seen; i++)
-                        if (verified_pids[i] == wpid) seen = 1;
-                    for (int i = 0; i < nprobes && !seen; i++)
-                        if (probes[i] == wpid) seen = 1;
-                    if (!seen) probes[nprobes++] = wpid;
-                }
-                if (atomic_load_explicit(&w->done, memory_order_relaxed)) continue;
-                if ((l->flags & NT_WLINK_ALL) && nneed < NT_BUCKETS) {
-                    for (uint32_t i = 0; i < w->count; i++)
-                        if (bucket_insert(need_b, &nneed, bucket_idx(w->obj[i]))) expanded = 1;
-                }
-            }
-
-            /* Never call kill() while holding any spinlock: unlock first, probe/reap, then retry.
-             * Also never fall through to wake_all_on_obj while expanded != 0. */
-            if (nprobes > 0 || expanded) {
-                buckets_unlock(held_b, nheld);
-                uint32_t probe_tick = allow_live_cache ? nt_now_tick() : 0;
-                for (int i = 0; i < nprobes; i++) {
-                    if (kill((pid_t)probes[i], 0) < 0 && errno == ESRCH) {
-                        nt_pid_cache_drop(probes[i]);
-                        reap_dead_pid(probes[i]);
-                    } else {
-                        if (allow_live_cache) nt_pid_cache_alive(probes[i], probe_tick);
-                        if (nverified < NT_VERIFIED_PIDS)
-                            verified_pids[nverified++] = probes[i];
-                    }
-                }
-                if (expanded) {
-                    if (tries >= 15) {
-                        for (uint32_t i = 0; i < NT_BUCKETS; i++) held_b[i] = i;
-                        nheld = NT_BUCKETS;
-                    } else {
-                        memcpy(held_b, need_b, nneed * sizeof need_b[0]);
-                        nheld = nneed;
-                    }
-                }
-                continue;
-            }
-        }
-
-        ev_slow_enter(o);
-        switch (cmd) {
-        case NTSYNC_IOC_SEM_RELEASE:
-            if (v[0] > o->b - o->a) { ret = -LX_EOVERFLOW; break; }
-            out[0] = o->a;
-            nout = 1;
-            o->a += v[0];
-            if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
-                wake_any_on_obj(f->slot, wake_slots, &nwake);
-            }
-            break;
-        case NTSYNC_IOC_MUTEX_UNLOCK:
-            if (o->a != v[0]) { ret = -LX_EPERM; break; }
-            out[0] = v[0];
-            out[1] = o->b;
-            nout = 2;
-            if (!--o->b) o->a = 0;
-            if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
-                wake_any_on_obj(f->slot, wake_slots, &nwake);
-            }
-            break;
-        case NTSYNC_IOC_MUTEX_KILL:
-            if (o->a != v[0]) { ret = -LX_EPERM; break; }
-            o->c = 1;
-            o->a = 0;
-            o->b = 0;
-            if (o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
-                wake_any_on_obj(f->slot, wake_slots, &nwake);
-            }
-            break;
-        case NTSYNC_IOC_EVENT_SET:
-        case NTSYNC_IOC_EVENT_RESET:
-        case NTSYNC_IOC_EVENT_PULSE:
-            out[0] = o->b;
-            nout = 1;
-            o->b = cmd != NTSYNC_IOC_EVENT_RESET;
-            if (o->b && o->nwait) {
-                if (o->nwait_all) wake_all_on_obj(f->slot, wake_slots, &nwake);
-                wake_any_on_obj(f->slot, wake_slots, &nwake);
-            }
-            if (cmd == NTSYNC_IOC_EVENT_PULSE) o->b = 0;
-            break;
-        case NTSYNC_IOC_SEM_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
-        case NTSYNC_IOC_MUTEX_READ:
-            out[0] = o->a;
-            out[1] = o->b;
-            nout = 2;
-            if (o->c) ret = -LX_EOWNERDEAD; /* the values are copied out all the same */
-            break;
-        case NTSYNC_IOC_EVENT_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
-        }
-        ev_slow_exit(o);
-        buckets_unlock(held_b, nheld);
-        for (int i = 0; i < nwake; i++) sig_shared_sleeper_kick(wake_slots[i]);
+    int all = change_begin(o);
+    if (!live(slot, gen, type)) { change_end(o, all, &k); return -LX_EINVAL; }
+    switch (cmd) {
+    case NTSYNC_IOC_SEM_RELEASE:
+        if (v[0] > o->b - o->a) { ret = -LX_EOVERFLOW; break; }
+        out[0] = o->a;
+        nout = 1;
+        o->a += v[0];
+        change_wake(o, all, &k);
         break;
+    case NTSYNC_IOC_MUTEX_UNLOCK:
+        if (o->a != v[0]) { ret = -LX_EPERM; break; }
+        out[0] = v[0];
+        out[1] = o->b;
+        nout = 2;
+        if (!--o->b) o->a = 0;
+        change_wake(o, all, &k);
+        break;
+    case NTSYNC_IOC_MUTEX_KILL:
+        if (o->a != v[0]) { ret = -LX_EPERM; break; }
+        o->c = 1;
+        o->a = 0;
+        o->b = 0;
+        change_wake(o, all, &k);
+        break;
+    case NTSYNC_IOC_EVENT_SET:
+    case NTSYNC_IOC_EVENT_RESET:
+    case NTSYNC_IOC_EVENT_PULSE:
+        out[0] = o->b;
+        nout = 1;
+        o->b = cmd != NTSYNC_IOC_EVENT_RESET;
+        if (o->b) change_wake(o, all, &k);
+        if (cmd == NTSYNC_IOC_EVENT_PULSE) o->b = 0;
+        break;
+    case NTSYNC_IOC_SEM_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
+    case NTSYNC_IOC_MUTEX_READ:
+        out[0] = o->a;
+        out[1] = o->b;
+        nout = 2;
+        if (o->c) ret = -LX_EOWNERDEAD; /* the values are copied out all the same */
+        break;
+    case NTSYNC_IOC_EVENT_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
     }
+    change_end(o, all, &k);
     if (nout && (ret == 0 || ret == -LX_EOWNERDEAD) && lkd_user_write(arg, out, (size_t)nout * 4) < 0) return -LX_EFAULT;
     return ret;
 }
 
+/* Every ntsync ioctl comes here (sys_misc.c), so the descriptors have no .ioctl: *done tells whether fd was an ntsync
+ * descriptor. */
+int64_t lkd_ntsync_ioctl(lkd_task *t, int fd, uint32_t cmd, uint64_t arg, int *done)
+{
+    uint32_t slot, gen;
+    struct fd_op f = { &slot, &gen, 0 };
+    *done = 0;
+    if (!g_nt || lkd_fd_peek(t, &fd, 1, peek_op, &f) < 0) return 0;
+    *done = 1;
+    return f.dev ? dev_op(t, slot, gen, cmd, arg) : obj_op(slot, gen, cmd, arg);
+}
+
 static const lkd_fd_ops g_dev_ops = {
-    .name = "ntsync", .ioctl = dev_ioctl, .fstat = nt_fstat, .describe = nt_describe, .release = nt_release,
+    .name = "ntsync", .fstat = nt_fstat, .describe = nt_describe, .release = nt_release,
 };
 static const lkd_fd_ops g_obj_ops = {
-    .name = "ntsync-object", .ioctl = obj_ioctl, .fstat = nt_fstat, .describe = nt_describe, .release = nt_release,
+    .name = "ntsync-object", .fstat = nt_fstat, .describe = nt_describe, .release = nt_release,
 };
 
 /* ---- open, SCM_RIGHTS --------------------------------------------------------------------------- */
@@ -1352,27 +886,20 @@ int lkd_ntsync_open_device(lkd_task *t, uint32_t lx_flags, lkd_fdobj **out)
     uint64_t ino;
     int anchor = anchor_new(&ino);
     if (anchor < 0) return anchor;
-    uint32_t s = slot_reserve(ino);
+    uint32_t gen = 0;
+    table_lock();
+    uint32_t s = slot_alloc(NT_DEV, ino, 0, 0, 0, 0, &gen);
+    table_unlock();
     if (!s) { close(anchor); return -LX_ENOMEM; }
-    meta_lock();
-    struct nt_obj *o = obj(s);
-    o->refs = 1;
-    o->ino = ino;
-    hash_put(ino, s);
-    uint32_t gen = atomic_load_explicit(&o->gen, memory_order_relaxed);
-    atomic_store_explicit(&o->type, NT_DEV, memory_order_release);
-    meta_unlock();
-    lkd_fdobj *o_fd = file_new(s, gen, ino, anchor, 1);
-    if (!o_fd) {
-        meta_lock();
-        if (atomic_load_explicit(&obj(s)->gen, memory_order_relaxed) == gen) slot_put_locked(s);
-        meta_unlock();
+    lkd_fdobj *o = file_new(s, gen, ino, anchor, 1);
+    if (!o) {
+        slot_put_gen(s, gen);
         close(anchor);
         return -LX_ENOMEM;
     }
-    atomic_store(&o_fd->status_flags, (lx_flags & (LX_O_ACCMODE | LX_O_NONBLOCK)) | LX_O_LARGEFILE);
-    o_fd->gpath = strdup("/dev/ntsync");
-    *out = o_fd;
+    atomic_store(&o->status_flags, (lx_flags & (LX_O_ACCMODE | LX_O_NONBLOCK)) | LX_O_LARGEFILE);
+    o->gpath = strdup("/dev/ntsync");
+    *out = o;
     return 0;
 }
 
@@ -1389,50 +916,37 @@ int lkd_ntsync_import(int host_fd, lkd_fdobj **out)
 {
     struct stat st;
     if (fstat(host_fd, &st) < 0 || !S_ISFIFO(st.st_mode) || !st.st_ino || !nt_map()) return 0;
-    struct pollfd p = { .fd = host_fd, .events = POLLIN, .revents = 0 };
-    int avail = 0;
-    if (poll(&p, 1, 0) != 1 || !(p.revents & POLLHUP) || ioctl(host_fd, FIONREAD, &avail) < 0 || avail) return 0;
-    meta_lock();
-    uint32_t s = hash_get(st.st_ino);
-    if (!s || atomic_load_explicit(&obj(s)->type, memory_order_relaxed) == NT_FREE) { meta_unlock(); return 0; }
-    int is_dev = (atomic_load_explicit(&obj(s)->type, memory_order_relaxed) == NT_DEV);
-    uint32_t gen = atomic_load_explicit(&obj(s)->gen, memory_order_relaxed);
-    if (is_dev) {
-        obj(s)->refs++;
-        meta_unlock();
-    } else {
-        meta_unlock();
-        bucket_lock(s);
-        meta_lock();
-        uint32_t cur_t = atomic_load_explicit(&obj(s)->type, memory_order_relaxed);
-        if (hash_get(st.st_ino) != s ||
-            atomic_load_explicit(&obj(s)->gen, memory_order_relaxed) != gen ||
-            cur_t == NT_FREE || cur_t == NT_DEV) {
-            meta_unlock();
-            bucket_unlock(s);
-            return 0;
+    table_lock();
+    uint32_t s = hash_get(st.st_ino), gen = 0;
+    struct nt_obj *o = s ? obj(s) : NULL;
+    int ok = 0, dev = 0;
+    if (o) {
+        obj_lock(o);
+        if ((ok = o->type != NT_FREE && o->ino == st.st_ino)) {
+            o->refs++;
+            gen = o->gen;
+            dev = o->type == NT_DEV;
         }
-        obj(s)->refs++;
-        meta_unlock();
-        bucket_unlock(s);
+        obj_unlock(o);
     }
-    fcntl(host_fd, F_SETFD, FD_CLOEXEC);
-    lkd_fdobj *f = file_new(s, gen, st.st_ino, host_fd, is_dev);
-    if (!f) {
-        if (is_dev) {
-            meta_lock();
-            if (atomic_load_explicit(&obj(s)->gen, memory_order_relaxed) == gen) slot_put_locked(s);
-            meta_unlock();
-        } else {
-            bucket_lock(s);
-            meta_lock();
-            if (atomic_load_explicit(&obj(s)->gen, memory_order_relaxed) == gen) slot_put_locked(s);
-            meta_unlock();
-            bucket_unlock(s);
-        }
+    table_unlock();
+    if (!ok) return 0;
+    /* Its inode names an object: still check that it is an anchor, with no writer and empty. Its own O_NONBLOCK
+     * (anchor_new) lets a read() tell, 0 for the end of file, without the poll() that took 8 us in a game. Any other
+     * pipe may block, or lose a byte: only a pipe whose inode an object holds is read. */
+    int fl = fcntl(host_fd, F_GETFL);
+    char c;
+    if (st.st_size || fl < 0 || !(fl & O_NONBLOCK) || read(host_fd, &c, 1) != 0) {
+        slot_put_gen(s, gen);
         return 0;
     }
-    if (is_dev) f->gpath = strdup("/dev/ntsync");
+    fcntl(host_fd, F_SETFD, FD_CLOEXEC);
+    lkd_fdobj *f = file_new(s, gen, st.st_ino, host_fd, dev);
+    if (!f) {
+        slot_put_gen(s, gen);
+        return 0;
+    }
+    if (dev) f->gpath = strdup("/dev/ntsync");
     *out = f;
     return 1;
 }
@@ -1440,34 +954,20 @@ int lkd_ntsync_import(int host_fd, lkd_fdobj **out)
 /* ---- process life ------------------------------------------------------------------------------- */
 
 /* The last guest process of this host process exits: release the slots its descriptors still hold (the host
- * kernel will close the anchors). */
+ * kernel will close the anchors). Its threads' waiter slots stay: some may still be in a wait, and waiter_of takes
+ * back those of a dead process. */
 void sig_ntsync_host_exit(void)
 {
     if (!g_nt) return;
-    pid_t me = nt_mypid();
-    nt_pid_cache_drop((int32_t)me);
+    pid_t me = getpid();
     pthread_mutex_lock(&g_files_lock);
-    wait_all_lock();
-    for (uint32_t wi = 1; wi <= NT_WAITERS; wi++) {
-        struct nt_waiter *w = waiter(wi);
-        if (w->used && w->pid == (int32_t)me)
-            waiter_unlink_and_free_meta_held(wi);
-    }
     for (struct nt_file *f = g_files; f; f = f->next) {
         if (f->pid != me) continue;
-        if (f->slot && f->slot <= NT_OBJS &&
-            atomic_load_explicit(&obj(f->slot)->gen, memory_order_relaxed) == f->gen)
-            slot_put_locked(f->slot);
+        slot_put_gen(f->slot, f->gen);
         f->pid = 0;
     }
-    wait_all_unlock();
     pthread_mutex_unlock(&g_files_lock);
 }
 
 /* In a fork child: the list lock may have been held by a thread that does not exist here. */
-void sig_ntsync_fork_child(void)
-{
-    atomic_store_explicit(&g_nt_pid, 0, memory_order_relaxed);
-    memset((void *)g_live_cache, 0, sizeof g_live_cache);
-    pthread_mutex_init(&g_files_lock, NULL);
-}
+void sig_ntsync_fork_child(void) { pthread_mutex_init(&g_files_lock, NULL); }
