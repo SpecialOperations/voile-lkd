@@ -63,6 +63,9 @@ enum {
   WSD_EVENT_IMPORT = 38,     /* wsd_event_import: import MTLSharedEvent send right from Mach stash */
   WSD_EVENT_DESTROY = 39,    /* wsd_event_destroy: release imported MTLSharedEvent */
   WSD_PRESENT_REGION2 = 40,  /* wsd_present_region2: overlay present with optional GPU wait/signal event */
+  WSD_CAMERA_LIST = 41,      /* no payload: enumerate macOS AVFoundation cameras */
+  WSD_CAMERA_OPEN = 42,      /* wsd_camera_open + 1 SHM fd: start BGR24 camera capture into double-buffered SHM */
+  WSD_CAMERA_CLOSE = 43,     /* wsd_camera_stream: stop camera capture and release SHM */
 };
 
 /* server -> client */
@@ -87,6 +90,9 @@ enum {
   WSD_EV_APP_DEACTIVATED = 118, /* no payload: another app became the active one (Cmd-Tab, a click, a link opened) */
   WSD_EV_CLIPBOARD = 119,       /* UTF-8 text: the Mac's general pasteboard changed */
   WSD_EV_MACH_PORT = 120,       /* wsd_ev_mach_port: bootstrap service name for Mach port transfer */
+  WSD_EV_CAMERA_LIST = 121,     /* wsd_ev_camera_list + count * wsd_camera_info */
+  WSD_EV_CAMERA_OPENED = 122,   /* wsd_ev_camera_opened: result of WSD_CAMERA_OPEN */
+  WSD_EV_CAMERA_FRAME = 123,    /* wsd_ev_camera_frame: new frame published in SHM */
 };
 
 enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
@@ -293,6 +299,69 @@ struct wsd_present_region2 {
   uint64_t signal_value;
 };
 
+/* Camera capture (AVFoundation -> BGR24 double-buffered SHM for LKD /dev/video*). */
+#define WSD_CAMERA_MAX_DEVS  8u
+#define WSD_CAMERA_MAX_MODES 8u
+enum {
+  WSD_CAMERA_STATUS_STARTING = 0,
+  WSD_CAMERA_STATUS_STREAMING = 1,
+  WSD_CAMERA_STATUS_DENIED = 2,
+  WSD_CAMERA_STATUS_ERROR = 3,
+};
+struct wsd_camera_mode {
+  uint32_t width;
+  uint32_t height;
+  uint32_t fps_num;
+  uint32_t fps_den;
+};
+struct wsd_camera_info {
+  uint32_t index;
+  uint32_t mode_count;
+  char name[32];
+  struct wsd_camera_mode modes[WSD_CAMERA_MAX_MODES];
+};
+struct wsd_ev_camera_list {
+  uint32_t count;
+  uint32_t reserved;
+};
+struct wsd_camera_shm {
+  uint64_t frame_seq;    /* server increments (release) after writing slot (frame_seq & 1) */
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;       /* width * 3 (BGR24) */
+  uint32_t status;       /* WSD_CAMERA_STATUS_* */
+  uint32_t reserved0;
+  uint64_t timestamp_ns;
+  uint64_t reserved[3];
+};
+struct wsd_camera_open {
+  uint32_t stream_id;
+  uint32_t camera_index;
+  uint32_t width;
+  uint32_t height;
+  uint32_t fps_den;
+  uint32_t reserved;
+  uint64_t offset;
+  uint64_t size;
+};
+struct wsd_camera_stream {
+  uint32_t stream_id;
+  uint32_t reserved;
+};
+struct wsd_ev_camera_opened {
+  uint32_t stream_id;
+  uint32_t width;
+  uint32_t height;
+  uint32_t status;
+  int32_t err;
+  uint32_t reserved;
+};
+struct wsd_ev_camera_frame {
+  uint32_t stream_id;
+  uint32_t status;
+  uint64_t frame_seq;
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define WSD_ASSERT_SIZE(t, n) _Static_assert(sizeof(struct t) == (n), #t " layout")
 #elif defined(__cplusplus)
@@ -323,5 +392,13 @@ WSD_ASSERT_SIZE(wsd_buffer_attach_surface, 32);
 WSD_ASSERT_SIZE(wsd_event_import, 16);
 WSD_ASSERT_SIZE(wsd_event_destroy, 8);
 WSD_ASSERT_SIZE(wsd_present_region2, 64);
+WSD_ASSERT_SIZE(wsd_camera_mode, 16);
+WSD_ASSERT_SIZE(wsd_camera_info, 168);
+WSD_ASSERT_SIZE(wsd_ev_camera_list, 8);
+WSD_ASSERT_SIZE(wsd_camera_shm, 64);
+WSD_ASSERT_SIZE(wsd_camera_open, 40);
+WSD_ASSERT_SIZE(wsd_camera_stream, 8);
+WSD_ASSERT_SIZE(wsd_ev_camera_opened, 24);
+WSD_ASSERT_SIZE(wsd_ev_camera_frame, 16);
 
 #endif

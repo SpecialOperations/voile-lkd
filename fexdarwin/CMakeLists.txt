@@ -46,7 +46,8 @@ add_executable(fexdarwin-run
   src/Ia32Syscall.cpp
   src/LkdGlue.cpp
   src/LkdLoader.cpp
-  src/LkdShim.c)
+  src/LkdShim.c
+  src/WsdCameraClient.c)
 
 target_include_directories(fexdarwin-run PRIVATE
   include
@@ -58,8 +59,9 @@ target_include_directories(fexdarwin-run PRIVATE
   ${FEX_SOURCE_DIR}/FEXHeaderUtils
   ${FEX_SOURCE_DIR}/CodeEmitter
   ${LKD_DIR}/include)
-# LkdShim.c alone uses LKD internal headers.
+# LkdShim.c and WsdCameraClient.c use LKD procfs headers.
 set_source_files_properties(src/LkdShim.c PROPERTIES INCLUDE_DIRECTORIES ${LKD_DIR}/src/include COMPILE_OPTIONS -std=c11)
+set_source_files_properties(src/WsdCameraClient.c PROPERTIES INCLUDE_DIRECTORIES "${LKD_DIR}/src/include;${LKD_DIR}/src/procfs;${CMAKE_CURRENT_SOURCE_DIR}/../wsd" COMPILE_OPTIONS -std=c11)
 
 # These must match the definitions FEXCore itself was compiled with: several public structs change layout with them.
 target_compile_definitions(fexdarwin-run PRIVATE

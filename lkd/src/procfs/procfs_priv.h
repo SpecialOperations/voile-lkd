@@ -191,6 +191,11 @@ int pf_dev_readdir(uint64_t i, char name[256], uint8_t *dt, uint64_t *ino);
 int pf_dev_open(lkd_task *t, const struct pf_node *n, uint32_t fl, lkd_fdobj **out);
 int64_t pf_dev_readlink(const struct pf_node *n, char *buf, size_t cap);
 
+/* ---- V4L2 (/dev/video*) (v4l2.c) -------------------------------------------------------------- */
+
+int pf_v4l2_count(void);
+int pf_v4l2_open(lkd_task *t, int index, uint32_t fl, lkd_fdobj **out);
+
 /* ---- Generated file objects (file.c) ---------------------------------------------------------- */
 
 /* st_dev of a mount (learned from the vfs on first use). */

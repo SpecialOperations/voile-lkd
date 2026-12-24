@@ -1,0 +1,4 @@
+LIBRARY obelisk_csc.dll
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

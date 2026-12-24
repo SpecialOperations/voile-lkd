@@ -76,4 +76,44 @@ int lkd_procfs_dev_adopt(int host_fd, const struct stat *st, uint32_t lx_flags, 
  * the host's hw.logicalcpu. */
 int lkd_procfs_ncpu(void);
 
+/* ---- Video4Linux2 (/dev/video*) backend (engine / tests) -------------------------------------- */
+
+#define LKD_V4L2_MAX_DEVS   8
+#define LKD_V4L2_MAX_MODES  8
+
+struct lkd_v4l2_mode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;  /* numerator of frame interval, e.g. 1 */
+    uint32_t fps_den;  /* denominator of frame interval, e.g. 30 (for 30 fps) */
+};
+
+struct lkd_v4l2_dev_info {
+    uint32_t index;
+    uint32_t mode_count;
+    char name[32];     /* NUL-terminated UTF-8 friendly name (v4l2_capability.card) */
+    struct lkd_v4l2_mode modes[LKD_V4L2_MAX_MODES];
+};
+
+struct lkd_v4l2_stream;
+
+struct lkd_v4l2_backend {
+    /* Enumerate currently available host cameras into out[0..max_devs-1]. Returns count (0..max_devs) or -errno. */
+    int (*list_devs)(struct lkd_v4l2_dev_info *out, int max_devs);
+    /* Start streaming BGR24 frames from camera `index` at requested width x height @ fps_den.
+     * Returns 0 with *out set (and actual_w/actual_h filled) or -LX_E*. */
+    int (*open_stream)(uint32_t index, uint32_t width, uint32_t height, uint32_t fps_den,
+                       struct lkd_v4l2_stream **out, uint32_t *actual_w, uint32_t *actual_h);
+    /* Wait up to timeout_ms for a frame newer than *seq and copy BGR24 into dst (cap bytes).
+     * Updates *seq on success. Returns bytes copied (>0), 0 on timeout, or -LX_E*. */
+    int64_t (*read_frame)(struct lkd_v4l2_stream *s, uint64_t *seq, void *dst, size_t cap, int timeout_ms);
+    /* Optional: host fd readable when a frame arrives, or -1. */
+    int (*poll_fd)(struct lkd_v4l2_stream *s);
+    /* Stop and release a stream opened with open_stream. */
+    void (*close_stream)(struct lkd_v4l2_stream *s);
+};
+
+/* Register (copied) or clear (NULL) the V4L2 camera backend. */
+void lkd_procfs_set_v4l2(const struct lkd_v4l2_backend *ops);
+
 #endif

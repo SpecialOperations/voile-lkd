@@ -221,6 +221,8 @@ extern "C" int fexdarwin_lkd_install_stdio(lkd_task* t);
 extern "C" int fexdarwin_lkd_bind(const char* guest_path, const char* host_dir, int ro);
 extern "C" void fexdarwin_lkd_root_ro(int ro);
 extern "C" void fexdarwin_lkd_register_cpuid(void);
+extern "C" void fexdarwin_camera_set_wsd_dir(const char* host_dir);
+extern "C" void fexdarwin_lkd_register_v4l2(void);
 
 int RunWithLkd(const Args& A, const HostOptions& Opt) {
   lkd_config Cfg {};
@@ -286,6 +288,7 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
         fprintf(stderr, "[fexdarwin] bind %s -> %s failed %d\n", Guest.c_str(), Hostp.c_str(), E);
         return 2;
       }
+      if (Guest == "/run/obelisk") fexdarwin_camera_set_wsd_dir(Hostp.c_str());
       if (Opt.Trace) fprintf(stderr, "[fexdarwin] bind %s -> %s%s\n", Guest.c_str(), Hostp.c_str(), Ro ? " (ro)" : "");
     }
   }
@@ -318,6 +321,7 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
   if (!G->CTX->InitCore()) { fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n"); return 70; }
   G->Signals->Install();
   fexdarwin_lkd_register_cpuid();
+  fexdarwin_lkd_register_v4l2();
 
   GuestThread* Main = CreateGuestThread(nullptr);
   if (!Main) { fprintf(stderr, "[fexdarwin] no host memory for the first guest thread\n"); return 70; }

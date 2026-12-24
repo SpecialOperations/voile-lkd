@@ -19,6 +19,8 @@
 #include "procfs_priv.h"
 
 enum { D_NULL, D_ZERO, D_FULL, D_RANDOM, D_URANDOM, D_TTY, D_CONSOLE, D_PTMX, D_NTSYNC, D_N };
+#define D_VIDEO_BASE 100
+#define V4L2_MAJOR   81
 struct dev { const char *name; uint16_t perm; uint8_t major, minor; };
 static const struct dev g_dev[D_N] = {
     [D_NULL] = { "null", 0666, 1, 3 }, [D_ZERO] = { "zero", 0666, 1, 5 }, [D_FULL] = { "full", 0666, 1, 7 },
@@ -74,18 +76,40 @@ int pf_dev_lookup(const char *name, struct pf_node *n)
         n->ino = dev_ino(D_N + N_LNK);
         return 0;
     }
+    if (!strncmp(name, "video", 5) && name[5] >= '0' && name[5] <= '9') {
+        char *end = NULL;
+        unsigned long idx = strtoul(name + 5, &end, 10);
+        if (end && *end == '\0' && (name[5] != '0' || name[6] == '\0') && idx < LKD_V4L2_MAX_DEVS) {
+            int cnt = pf_v4l2_count();
+            if ((int)idx < cnt) {
+                n->kind = PK_DEVNODE;
+                n->sub = D_VIDEO_BASE + (int)idx;
+                n->mode = LX_S_IFCHR | 0666;
+                n->nlink = 1;
+                n->rdev = ((uint64_t)V4L2_MAJOR << 8) | (uint64_t)idx;
+                n->ino = 0x200 + (uint64_t)idx;
+                return 0;
+            }
+        }
+    }
     return -LX_ENOENT;
 }
 
 int pf_dev_readdir(uint64_t i, char name[256], uint8_t *dt, uint64_t *ino)
 {
     if (i >= D_NTSYNC && !lkd_ntsync_available()) i++; /* no /dev/ntsync: the entries after it move up */
-    if (i >= N_ENT) return 0;
-    if (i < D_N) { snprintf(name, 256, "%s", g_dev[i].name); *dt = LX_DT_CHR; }
-    else if (i < (uint64_t)(D_N + N_LNK)) { snprintf(name, 256, "%s", g_lnk[i - D_N].name); *dt = LX_DT_LNK; }
-    else { snprintf(name, 256, "pts"); *dt = LX_DT_DIR; }
-    *ino = dev_ino((int)i);
-    return 1;
+    if (i < D_N) { snprintf(name, 256, "%s", g_dev[i].name); *dt = LX_DT_CHR; *ino = dev_ino((int)i); return 1; }
+    if (i < (uint64_t)(D_N + N_LNK)) { snprintf(name, 256, "%s", g_lnk[i - D_N].name); *dt = LX_DT_LNK; *ino = dev_ino((int)i); return 1; }
+    if (i == (uint64_t)(D_N + N_LNK)) { snprintf(name, 256, "pts"); *dt = LX_DT_DIR; *ino = dev_ino((int)i); return 1; }
+    uint64_t vidx = i - N_ENT;
+    int cnt = pf_v4l2_count();
+    if (cnt > 0 && vidx < (uint64_t)cnt) {
+        snprintf(name, 256, "video%llu", (unsigned long long)vidx);
+        *dt = LX_DT_CHR;
+        *ino = 0x200 + vidx;
+        return 1;
+    }
+    return 0;
 }
 
 int64_t pf_dev_readlink(const struct pf_node *n, char *buf, size_t cap)
@@ -333,6 +357,11 @@ static int open_host_tty(const struct pf_node *n, uint32_t fl, lkd_fdobj **out)
 int pf_dev_open(lkd_task *t, const struct pf_node *n, uint32_t fl, lkd_fdobj **out)
 {
     if (fl & LX_O_DIRECTORY) return -LX_ENOTDIR;
+    if (n->sub >= D_VIDEO_BASE && n->sub < D_VIDEO_BASE + LKD_V4L2_MAX_DEVS) {
+        int rc = pf_v4l2_open(t, n->sub - D_VIDEO_BASE, fl, out);
+        if (rc == 0) (*out)->ino = n->ino;
+        return rc;
+    }
     switch (n->sub) {
     case D_TTY: case D_CONSOLE: return open_host_tty(n, fl, out);
     case D_PTMX: return -LX_ENODEV;   /* no pseudo terminal support */
