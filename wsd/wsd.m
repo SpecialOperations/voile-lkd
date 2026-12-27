@@ -1601,11 +1601,98 @@ static int camera_mode_priority(uint32_t w, uint32_t h) {
   return 100;
 }
 
+static int wsd_contains_case_insensitive(const char *haystack, const char *needle) {
+  size_t nlen = strlen(needle);
+  if (nlen == 0) return 1;
+  for (const char *p = haystack; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) return 1;
+  }
+  return 0;
+}
+
+/* Wine's V4L2 avicap32/qcap path decodes `v4l2_capability.card` via CP_ACP
+ * rather than UTF-8, turning localized macOS camera names like
+ * "MacBook Pro的相机" into mojibake in Windows apps. Keep pure printable ASCII
+ * names verbatim; transliterate common typographic punctuation and strip
+ * remaining non-ASCII bytes for localized names. */
+static void wsd_sanitize_camera_name(const char *src, char *dst, size_t dst_cap) {
+  if (dst_cap == 0) return;
+  if (!src || !src[0]) {
+    snprintf(dst, dst_cap, "%s", "macOS Camera");
+    return;
+  }
+
+  int pure_ascii = 1;
+  for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+    if (*p < 0x20 || *p > 0x7E) {
+      pure_ascii = 0;
+      break;
+    }
+  }
+  if (pure_ascii) {
+    snprintf(dst, dst_cap, "%s", src);
+    return;
+  }
+
+  char buf[64];
+  size_t n = 0;
+  int prev_space = 1;
+  for (const unsigned char *p = (const unsigned char *)src; *p && n + 1 < sizeof(buf);) {
+    /* UTF-8 typographic single quotes U+2018/U+2019 (e.g. Continuity Camera
+     * "Ethan’s iPhone Camera") -> ASCII '\''. */
+    if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+      buf[n++] = '\'';
+      prev_space = 0;
+      p += 3;
+      continue;
+    }
+    /* UTF-8 en/em dash U+2013/U+2014 -> ASCII '-'. */
+    if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x93 || p[2] == 0x94)) {
+      buf[n++] = '-';
+      prev_space = 0;
+      p += 3;
+      continue;
+    }
+    if (*p >= 0x20 && *p <= 0x7E) {
+      if (*p == ' ') {
+        if (!prev_space) {
+          buf[n++] = ' ';
+          prev_space = 1;
+        }
+      } else {
+        buf[n++] = (char)*p;
+        prev_space = 0;
+      }
+      p++;
+      continue;
+    }
+    /* Non-ASCII UTF-8 sequence: treat as word separator if we already emitted text. */
+    if (!prev_space && n + 1 < sizeof(buf)) {
+      buf[n++] = ' ';
+      prev_space = 1;
+    }
+    p++;
+  }
+  while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '-' || buf[n - 1] == '_' ||
+                   buf[n - 1] == ':' || buf[n - 1] == '\'' || buf[n - 1] == '/')) {
+    n--;
+  }
+  buf[n] = '\0';
+
+  if (n == 0) {
+    snprintf(dst, dst_cap, "%s", "macOS Camera");
+  } else if (!wsd_contains_case_insensitive(buf, "camera") &&
+             !wsd_contains_case_insensitive(buf, "cam")) {
+    snprintf(dst, dst_cap, "%s Camera", buf);
+  } else {
+    snprintf(dst, dst_cap, "%s", buf);
+  }
+}
+
 static void wsd_populate_camera_info(AVCaptureDevice *dev, uint32_t idx, struct wsd_camera_info *info) {
   memset(info, 0, sizeof(*info));
   info->index = idx;
-  const char *nm = dev.localizedName.UTF8String;
-  snprintf(info->name, sizeof(info->name), "%s", (nm && nm[0]) ? nm : "macOS Camera");
+  wsd_sanitize_camera_name(dev.localizedName.UTF8String, info->name, sizeof(info->name));
 
   struct wsd_camera_mode cand[32];
   uint32_t ncand = 0;
