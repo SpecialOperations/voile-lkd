@@ -410,6 +410,9 @@ int main(int argc, char** argv) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Load();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  // Match Rosetta 2 and Direct3D 9: run legacy 32-bit x87 floating-point in hardware FP64 instead of slow 80-bit
+  // software emulation (zero impact on 64-bit SSE2 code; overridable via --fex-config X87REDUCEDPRECISION=0).
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_X87REDUCEDPRECISION, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, Opt.SmcMode == "none" ? "0" : Opt.SmcMode == "mtrack" ? "1" : "2");
   // Per-process override for local A/B runs. Explicit --fex-config wins.
   const char* Profile = getenv("FEXDARWIN_VR_CACHE");

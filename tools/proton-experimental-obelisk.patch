@@ -565,7 +565,24 @@ index 3efac71..3bae788 100644
              TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                              debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
                              sec[i].PointerToRawData, (int)pos, file_size, map_size,
-@@ -3892,8 +3923,13 @@ void virtual_init(void)
+@@ -3366,8 +3397,14 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
+                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
+             {
+-                ERR_(module)( "Could not map %s shared section %.8s\n", debugstr_us(nt_name), sec[i].Name );
+-                goto done;
++                WARN_(module)( "Could not map %s shared section %.8s as MAP_SHARED (16K host page conflict), falling back to private copy\n",
++                               debugstr_us(nt_name), sec[i].Name );
++                if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
++                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE ) != STATUS_SUCCESS)
++                {
++                    ERR_(module)( "Could not map %s shared section %.8s\n", debugstr_us(nt_name), sec[i].Name );
++                    goto done;
++                }
+             }
+ 
+             /* check if the import directory falls inside this section */
+@@ -3892,8 +3929,13 @@ void virtual_init(void)
      pthread_mutex_init( &virtual_mutex, &attr );
      pthread_mutexattr_destroy( &attr );
  
@@ -580,7 +597,7 @@ index 3efac71..3bae788 100644
      host_page_mask = host_page_size - 1;
      TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
  #endif
-@@ -4288,9 +4324,30 @@ TEB *virtual_alloc_first_teb(void)
+@@ -4288,9 +4330,30 @@ TEB *virtual_alloc_first_teb(void)
      SIZE_T block_size = signal_stack_mask + 1;
      SIZE_T total = 32 * block_size;
  
@@ -614,7 +631,7 @@ index 3efac71..3bae788 100644
      if (status)
      {
          ERR( "wine: failed to map the shared user data: %08x\n", status );
-@@ -4747,6 +4804,11 @@ void virtual_map_user_shared_data(void)
+@@ -4747,6 +4810,11 @@ void virtual_map_user_shared_data(void)
          ERR( "failed to open the USD section: %08x\n", status );
          exit(1);
      }
