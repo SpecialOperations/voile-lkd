@@ -265,13 +265,14 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
   auto *device = d3d11_device_.Get();
   auto *ctx = context_.Get();
   if (used.buffers) {
+    ConstantRing *ring = (use_constant_ring_ && used.floats <= kFloatConstants) ? &constant_ring_ : nullptr;
     HRESULT hr = S_OK;
     if (used.reads(kFloatSlot))
-      hr = constants.floats.upload(device, ctx, used.floats);
+      hr = constants.floats.upload_ring(device, ctx, ring, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, used.ints);
+      hr = constants.ints.upload_ring(device, ctx, ring, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, used.bools);
+      hr = constants.bools.upload_ring(device, ctx, ring, used.bools);
     if (SUCCEEDED(hr) && used.reads(kAlphaSlot)) {
       const auto &rs = state_.render();
       const DWORD colour = rs.fog_color();
@@ -279,30 +280,60 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
       const float block[] = {
           float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_scale(), rs.fog_end(), rs.fog_density(), 0,
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
-      hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
+      hr = ps_alpha_constants_.update_ring(device, ctx, ring, block, sizeof(block));
     }
     if (SUCCEEDED(hr) && used.reads(kBumpSlot)) {
       const BumpEnvState bump = resolve_bump_env(texture_stages_);
-      hr = ps_bump_constants_.update(device, ctx, &bump, sizeof(bump));
+      hr = ps_bump_constants_.update_ring(device, ctx, ring, &bump, sizeof(bump));
     }
     if (FAILED(hr))
       return hr;
     ID3D11Buffer *buffers[] = {
-        constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
-        ps_alpha_constants_.buffer(), ps_bump_constants_.buffer()
+        used.reads(kFloatSlot) ? constants.floats.bound_buffer(ring) : nullptr,
+        used.reads(kIntSlot) ? constants.ints.bound_buffer(ring) : nullptr,
+        used.reads(kBoolSlot) ? constants.bools.bound_buffer(ring) : nullptr,
+        used.reads(kAlphaSlot) ? ps_alpha_constants_.bound_buffer(ring) : nullptr,
+        used.reads(kBumpSlot) ? ps_bump_constants_.bound_buffer(ring) : nullptr,
+    };
+    const UINT firsts[] = {
+        used.reads(kFloatSlot) ? constants.floats.first_constant() : 0u,
+        used.reads(kIntSlot) ? constants.ints.first_constant() : 0u,
+        used.reads(kBoolSlot) ? constants.bools.first_constant() : 0u,
+        used.reads(kAlphaSlot) ? ps_alpha_constants_.first_constant() : 0u,
+        used.reads(kBumpSlot) ? ps_bump_constants_.first_constant() : 0u,
+    };
+    const UINT nums[] = {
+        used.reads(kFloatSlot) ? constants.floats.num_constants() : 0u,
+        used.reads(kIntSlot) ? constants.ints.num_constants() : 0u,
+        used.reads(kBoolSlot) ? constants.bools.num_constants() : 0u,
+        used.reads(kAlphaSlot) ? ps_alpha_constants_.num_constants() : 0u,
+        used.reads(kBumpSlot) ? ps_bump_constants_.num_constants() : 0u,
     };
     const UINT cb_count = std::bit_width(used.buffers);
-    bool cb_changed = false;
+    UINT first_dirty = cb_count, last_dirty = 0;
     for (UINT i = 0; i < cb_count; ++i) {
-      if (d3d11_bound_.ps_cbs[i].Get() != buffers[i]) {
-        cb_changed = true;
-        break;
+      if (!used.reads(i))
+        continue;
+      if (d3d11_bound_.ps_cbs[i].Get() != buffers[i] ||
+          d3d11_bound_.ps_cb_first[i] != firsts[i] ||
+          d3d11_bound_.ps_cb_num[i] != nums[i]) {
+        if (first_dirty == cb_count)
+          first_dirty = i;
+        last_dirty = i + 1u;
       }
     }
-    if (cb_changed) {
-      ctx->PSSetConstantBuffers(0, cb_count, buffers);
-      for (UINT i = 0; i < cb_count; ++i)
+    if (first_dirty < last_dirty) {
+      const UINT span = last_dirty - first_dirty;
+      if (ring) {
+        context1_->PSSetConstantBuffers1(first_dirty, span, &buffers[first_dirty], &firsts[first_dirty], &nums[first_dirty]);
+      } else {
+        ctx->PSSetConstantBuffers(first_dirty, span, &buffers[first_dirty]);
+      }
+      for (UINT i = first_dirty; i < last_dirty; ++i) {
         d3d11_bound_.ps_cbs[i] = buffers[i];
+        d3d11_bound_.ps_cb_first[i] = firsts[i];
+        d3d11_bound_.ps_cb_num[i] = nums[i];
+      }
     }
   }
   if (d3d11_bound_.ps.Get() != program.shader.Get()) {
@@ -318,37 +349,71 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
   auto *device = d3d11_device_.Get();
   auto *ctx = context_.Get();
   if (used.buffers) {
+    ConstantRing *ring = (use_constant_ring_ && used.floats <= kFloatConstants && !used.reads(kFarFloatSlot))
+        ? &constant_ring_
+        : nullptr;
     HRESULT hr = S_OK;
     if (used.floats)
-      hr = constants.floats.upload(device, ctx, used.floats);
+      hr = constants.floats.upload_ring(device, ctx, ring, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, used.ints);
+      hr = constants.ints.upload_ring(device, ctx, ring, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, used.bools);
+      hr = constants.bools.upload_ring(device, ctx, ring, used.bools);
     if (SUCCEEDED(hr) && used.reads(kClipSlot))
-      hr = vs_clip_planes_.update(device, ctx, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
+      hr = vs_clip_planes_.update_ring(device, ctx, ring, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
     if (SUCCEEDED(hr) && used.reads(kViewportSlot)) {
       const float viewport[] = {float(viewport_.X), float(viewport_.Y), float(viewport_.Width), float(viewport_.Height)};
-      hr = vs_viewport_.update(device, ctx, viewport, sizeof(viewport));
+      hr = vs_viewport_.update_ring(device, ctx, ring, viewport, sizeof(viewport));
     }
     if (FAILED(hr))
       return hr;
     ID3D11Buffer *buffers[] = {
-        constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
-        vs_clip_planes_.buffer(), vs_viewport_.buffer()
+        used.floats ? constants.floats.bound_buffer(ring) : nullptr,
+        used.reads(kIntSlot) ? constants.ints.bound_buffer(ring) : nullptr,
+        used.reads(kBoolSlot) ? constants.bools.bound_buffer(ring) : nullptr,
+        used.reads(kClipSlot) ? vs_clip_planes_.bound_buffer(ring) : nullptr,
+        used.reads(kViewportSlot) ? vs_viewport_.bound_buffer(ring) : nullptr,
+    };
+    const UINT firsts[] = {
+        used.floats ? constants.floats.first_constant() : 0u,
+        used.reads(kIntSlot) ? constants.ints.first_constant() : 0u,
+        used.reads(kBoolSlot) ? constants.bools.first_constant() : 0u,
+        used.reads(kClipSlot) ? vs_clip_planes_.first_constant() : 0u,
+        used.reads(kViewportSlot) ? vs_viewport_.first_constant() : 0u,
+    };
+    const UINT nums[] = {
+        used.floats ? constants.floats.num_constants() : 0u,
+        used.reads(kIntSlot) ? constants.ints.num_constants() : 0u,
+        used.reads(kBoolSlot) ? constants.bools.num_constants() : 0u,
+        used.reads(kClipSlot) ? vs_clip_planes_.num_constants() : 0u,
+        used.reads(kViewportSlot) ? vs_viewport_.num_constants() : 0u,
     };
     const UINT cb_count = std::min<UINT>(std::bit_width(used.buffers), std::size(buffers));
-    bool cb_changed = false;
+    UINT first_dirty = cb_count, last_dirty = 0;
     for (UINT i = 0; i < cb_count; ++i) {
-      if (d3d11_bound_.vs_cbs[i].Get() != buffers[i]) {
-        cb_changed = true;
-        break;
+      const bool slot_used = (i == kFloatSlot) ? (used.floats != 0) : used.reads(i);
+      if (!slot_used)
+        continue;
+      if (d3d11_bound_.vs_cbs[i].Get() != buffers[i] ||
+          d3d11_bound_.vs_cb_first[i] != firsts[i] ||
+          d3d11_bound_.vs_cb_num[i] != nums[i]) {
+        if (first_dirty == cb_count)
+          first_dirty = i;
+        last_dirty = i + 1u;
       }
     }
-    if (cb_changed) {
-      ctx->VSSetConstantBuffers(0, cb_count, buffers);
-      for (UINT i = 0; i < cb_count; ++i)
+    if (first_dirty < last_dirty) {
+      const UINT span = last_dirty - first_dirty;
+      if (ring) {
+        context1_->VSSetConstantBuffers1(first_dirty, span, &buffers[first_dirty], &firsts[first_dirty], &nums[first_dirty]);
+      } else {
+        ctx->VSSetConstantBuffers(first_dirty, span, &buffers[first_dirty]);
+      }
+      for (UINT i = first_dirty; i < last_dirty; ++i) {
         d3d11_bound_.vs_cbs[i] = buffers[i];
+        d3d11_bound_.vs_cb_first[i] = firsts[i];
+        d3d11_bound_.vs_cb_num[i] = nums[i];
+      }
     }
     if (used.reads(kFarFloatSlot) && d3d11_bound_.vs_far_cb.Get() != buffers[0]) {
       const UINT first = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT, count = first;
@@ -779,6 +844,18 @@ MTLD3D9Device::prepare_shader_draw() {
   const auto &rs = state_.render();
   using Position = FixedInputs::Position;
 
+  if (use_constant_ring_ && constant_ring_.prepare_draw(context_.Get())) {
+    ID3D11Buffer *nulls[5]{};
+    context_->VSSetConstantBuffers(0, 5, nulls);
+    context_->PSSetConstantBuffers(0, 5, nulls);
+    for (UINT i = 0; i < 5; ++i) {
+      d3d11_bound_.vs_cbs[i].Reset();
+      d3d11_bound_.vs_cb_first[i] = d3d11_bound_.vs_cb_num[i] = 0;
+      d3d11_bound_.ps_cbs[i].Reset();
+      d3d11_bound_.ps_cb_first[i] = d3d11_bound_.ps_cb_num[i] = 0;
+    }
+  }
+
   // Fast path: programmable VS + PS with unchanged shader variant state skips PixelVariant/VertexVariant construction,
   // virtual compiled() lookups, and layout scans on ~85-90% of draws.
   if (!shader_programs_dirty_ && cached_pixel_program_ && cached_vertex_program_ &&
@@ -787,9 +864,12 @@ MTLD3D9Device::prepare_shader_draw() {
     float clip_planes[DeviceState::kClipPlanes * 4];
     if (rs.clip_plane_enable())
       state_.clip_space_planes(false, clip_planes);
-    if (HRESULT hr = bind_vertex_program(*cached_vertex_program_, vertex_constants_, clip_planes); FAILED(hr))
-      return hr;
-    return bind_pixel_program(*cached_pixel_program_, pixel_constants_);
+    HRESULT hr = bind_vertex_program(*cached_vertex_program_, vertex_constants_, clip_planes);
+    if (SUCCEEDED(hr))
+      hr = bind_pixel_program(*cached_pixel_program_, pixel_constants_);
+    if (use_constant_ring_)
+      constant_ring_.finish_draw(context_.Get());
+    return hr;
   }
 
   UINT stages = (1u << kFixedStages) - 1;
@@ -901,12 +981,14 @@ MTLD3D9Device::prepare_shader_draw() {
   } else {
     invalidate_shader_programs();
   }
-  if (HRESULT hr = bind_vertex_program(
-          *vertex_program, game_vertex ? vertex_constants_ : fixed_vertex_constants_, clip_planes
-      );
-      FAILED(hr))
-    return hr;
-  return bind_pixel_program(*pixel_program, pixel_shader_ ? pixel_constants_ : fixed_pixel_constants_);
+  HRESULT hr = bind_vertex_program(
+      *vertex_program, game_vertex ? vertex_constants_ : fixed_vertex_constants_, clip_planes
+  );
+  if (SUCCEEDED(hr))
+    hr = bind_pixel_program(*pixel_program, pixel_shader_ ? pixel_constants_ : fixed_pixel_constants_);
+  if (use_constant_ring_)
+    constant_ring_.finish_draw(context_.Get());
+  return hr;
 }
 
 } // namespace mullion::d3d9

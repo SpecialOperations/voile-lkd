@@ -1015,13 +1015,19 @@ private:
   // Device-lifetime cache of immutable D3D11 rasterizer/depth-stencil/blend/sampler states and last-bound pipeline
   // state to avoid redundant Neptune RPC calls on every draw.
   StateObjectCache state_cache_;
+  ConstantRing constant_ring_;
+  bool use_constant_ring_ = false;
   struct BoundD3D11State {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11Buffer> vs_cbs[5];
+    UINT vs_cb_first[5]{};
+    UINT vs_cb_num[5]{};
     ComPtr<ID3D11Buffer> vs_far_cb;
     ComPtr<ID3D11Buffer> ps_cbs[5];
+    UINT ps_cb_first[5]{};
+    UINT ps_cb_num[5]{};
     ComPtr<ID3D11Buffer> ib;
     DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
     UINT ib_offset = 0;

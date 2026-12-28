@@ -761,6 +761,17 @@ MTLD3D9Device::create_backend() {
   d3d11_device_->GetImmediateContext(&context_);
   device_removed_ = false;
   context_.As(&context1_);
+  {
+    D3D11_FEATURE_DATA_D3D11_OPTIONS opts{};
+    const char *ring_env = std::getenv("OBELISK_D3D9_CB_RING");
+    const bool ring_disabled = ring_env && ring_env[0] == '0' && ring_env[1] == '\0';
+    const bool supports_cb1 = !ring_disabled && context1_ &&
+        SUCCEEDED(d3d11_device_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &opts, sizeof(opts))) &&
+        opts.ConstantBufferOffsetting && opts.MapNoOverwriteOnDynamicConstantBuffer;
+    // Enable ConstantRing only when Neptune+DXMT zero-copy direct-SHM is active; on D3DMetal (where every CB1 draw
+    // would otherwise add an extra unmap_range RPC), stay on power-of-2 buckets for best guest throughput.
+    use_constant_ring_ = supports_cb1 && constant_ring_.init_direct_shm(d3d11_device_.Get(), context_.Get());
+  }
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
   if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(present_.BackBufferFormat), present_))
     return D3DERR_NOTAVAILABLE;
@@ -817,6 +828,8 @@ MTLD3D9Device::discard_backend() {
   target_width_ = target_height_ = 0;
   vertex_constants_.discard_device();
   pixel_constants_.discard_device();
+  constant_ring_.discard_device();
+  use_constant_ring_ = false;
   ps_alpha_constants_ = {};
   ps_bump_constants_ = {};
   vs_clip_planes_ = {};

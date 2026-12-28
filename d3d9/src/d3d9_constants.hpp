@@ -15,6 +15,70 @@ HRESULT update_constants(
     UINT used
 );
 
+// Dynamic ring constant buffer shared across draws via ID3D11DeviceContext1::*SetConstantBuffers1 offsets.
+// Uses 4 round-robin 1 MiB slices with D3D11_QUERY_EVENT fencing; on Neptune+DXMT each slice opts into zero-copy
+// direct-SHM unified memory (0 Map/Unmap RPCs, 0 host copies/renames), falling back to deferred NO_OVERWRITE sync on
+// D3DMetal or other D3D11.1 backends.
+class ConstantRing {
+public:
+  static constexpr UINT kSlices = 4u;
+  static constexpr UINT kCapacity = 1024u * 1024u;
+  static constexpr UINT kFallbackCapacity = 64u * 1024u;
+  static constexpr UINT kDrawReserve = 16u * 1024u;
+
+  bool init_direct_shm(ID3D11Device *device, ID3D11DeviceContext *context);
+  bool prepare_draw(ID3D11DeviceContext *context);
+
+  HRESULT allocate(
+      ID3D11Device *device, ID3D11DeviceContext *context, const void *data, UINT used_bytes,
+      UINT &out_first, UINT &out_num, uint64_t &out_gen
+  );
+
+  void finish_draw(ID3D11DeviceContext *context) {
+    if (mapped_) {
+      context->Unmap(slices_[active_].buffer.Get(), 0);
+      mapped_ = nullptr;
+    }
+  }
+
+  void discard_device() {
+    for (auto &s : slices_) {
+      s.buffer.Reset();
+      s.fence.Reset();
+      s.capacity = 0;
+      s.fence_issued = false;
+      s.direct_shm = false;
+    }
+    active_ = 0;
+    cursor_ = 0;
+    mapped_ = nullptr;
+    needs_discard_ = true;
+    ++generation_;
+  }
+
+  ID3D11Buffer *buffer() const {
+    return slices_[active_].buffer.Get();
+  }
+  uint64_t generation() const {
+    return generation_;
+  }
+
+private:
+  struct Slice {
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11Query> fence;
+    UINT capacity = 0;
+    bool fence_issued = false;
+    bool direct_shm = false;
+  };
+  Slice slices_[kSlices];
+  UINT active_ = 0;
+  UINT cursor_ = 0;
+  uint64_t generation_ = 1;
+  bool needs_discard_ = true;
+  char *mapped_ = nullptr;
+};
+
 // the registers of one type a Set*ShaderConstant* call writes and a stage's program reads
 template <typename T, UINT Width> class ConstantTable {
 public:
@@ -51,6 +115,7 @@ public:
     memcpy(registers, data, bytes);
     for (auto &b : buckets_)
       b.current = std::min(b.current, start);
+    ring_current_ = std::min(ring_current_, start);
     // a state block restores the whole table, most of it registers no one wrote
     const auto zero = [](T value) { return value == T{}; };
     UINT end = start + count;
@@ -64,6 +129,7 @@ public:
     std::ranges::fill(values_, T{});
     for (auto &b : buckets_)
       b.current = 0;
+    ring_current_ = 0;
     written_ = 0;
   }
 
@@ -74,6 +140,9 @@ public:
       b.capacity = b.current = 0;
     }
     active_ = 0;
+    ring_gen_ = 0;
+    ring_first_ = ring_num_ = ring_current_ = 0;
+    using_ring_ = false;
   }
 
   // the buffer with its first `registers` registers up to date, which are all the program reads
@@ -125,6 +194,35 @@ public:
     return buckets_[active_].buffer.Get();
   }
 
+  HRESULT
+  upload_ring(ID3D11Device *device, ID3D11DeviceContext *context, ConstantRing *ring, UINT registers) {
+    if (!ring || registers > 256u) {
+      using_ring_ = false;
+      return upload(device, context, registers);
+    }
+    using_ring_ = true;
+    if (ring_gen_ == ring->generation() && registers <= ring_current_)
+      return S_OK;
+    constexpr UINT stride = Width * sizeof(T);
+    HRESULT hr = ring->allocate(device, context, values_.data(), registers * stride, ring_first_, ring_num_, ring_gen_);
+    if (SUCCEEDED(hr))
+      ring_current_ = registers;
+    return hr;
+  }
+
+  ID3D11Buffer *
+  bound_buffer(const ConstantRing *ring) const {
+    return (using_ring_ && ring) ? ring->buffer() : buckets_[active_].buffer.Get();
+  }
+  UINT
+  first_constant() const {
+    return using_ring_ ? ring_first_ : 0u;
+  }
+  UINT
+  num_constants() const {
+    return using_ring_ ? ring_num_ : 0u;
+  }
+
 private:
   struct Bucket {
     ComPtr<ID3D11Buffer> buffer;
@@ -135,6 +233,11 @@ private:
   Bucket buckets_[6];
   UINT active_ = 0;
   UINT written_ = 0;
+  uint64_t ring_gen_ = 0;
+  UINT ring_first_ = 0;
+  UINT ring_num_ = 0;
+  UINT ring_current_ = 0;
+  bool using_ring_ = false;
 };
 
 inline constexpr UINT kFloatConstants = 256, kIntConstants = 16, kBoolConstants = 16;
@@ -171,15 +274,34 @@ struct ShaderConstants {
 class ConstantBlock {
 public:
   HRESULT update(ID3D11Device *device, ID3D11DeviceContext *context, const void *data, UINT size);
+  HRESULT update_ring(
+      ID3D11Device *device, ID3D11DeviceContext *context, ConstantRing *ring, const void *data, UINT size
+  );
 
   ID3D11Buffer *
   buffer() const {
     return buffer_.Get();
   }
+  ID3D11Buffer *
+  bound_buffer(const ConstantRing *ring) const {
+    return (using_ring_ && ring) ? ring->buffer() : buffer_.Get();
+  }
+  UINT
+  first_constant() const {
+    return using_ring_ ? ring_first_ : 0u;
+  }
+  UINT
+  num_constants() const {
+    return using_ring_ ? ring_num_ : 0u;
+  }
 
 private:
   ComPtr<ID3D11Buffer> buffer_;
   std::vector<char> contents_;
+  uint64_t ring_gen_ = 0;
+  UINT ring_first_ = 0;
+  UINT ring_num_ = 0;
+  bool using_ring_ = false;
 };
 
 } // namespace mullion::d3d9
