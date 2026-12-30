@@ -1,0 +1,62 @@
+Refresh cached 32-bit WoW64 unix buffers in lsteamclient instead of returning
+stale contents from the first call.
+
+Valve's 64-bit Linux steamclient.so serves ISteamFriends::GetPersonaName() and
+GetFriendPersonaName() out of a rotating ring buffer of static string slots.
+Under 32-bit WoW64, get_unix_buffer() falls through to unixlib.cpp's
+steamclient_get_unix_buffer(), which previously cached unix_ptr -> win32_ptr
+without re-copying on cache hits—causing 32-bit games (e.g. Black Ops II MP)
+calling GetPersonaName() to cycle through previously cached friend names.
+
+Track {ptr, len} per unix_ptr so cache hits copy fresh bytes in-place when
+the payload fits, and swap in the newly allocated larger buffer when it grows.
+
+--- a/unixlib.cpp
++++ b/unixlib.cpp
+@@ -802,32 +802,28 @@
+     return 0;
+ }
+ 
+-namespace std
+-{
+-template<> struct hash< struct u_buffer >
+-{
+-    using argument_type = struct u_buffer;
+-    using result_type = std::size_t;
+-    result_type operator()( argument_type const& buf ) const { return buf.ptr; }
+-};
+-}
++struct cached_buffer
++{
++    void *ptr;
++    UINT64 len;
++};
+ 
+ static pthread_mutex_t buffer_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+-static std::unordered_map< struct u_buffer, void * > buffer_cache;
++static std::unordered_map< UINT64, struct cached_buffer > buffer_cache;
+ 
+ template< typename Params >
+ static NTSTATUS steamclient_get_unix_buffer( Params *params, bool wow64 )
+ {
+-    struct cache_entry *entry;
+-    struct rb_entry *ptr;
+-
+     pthread_mutex_lock( &buffer_cache_lock );
+-    auto iter = buffer_cache.find( params->buf );
+-    if (iter != buffer_cache.end()) params->ptr = iter->second;
++    auto iter = buffer_cache.find( params->buf.ptr );
++    if (iter != buffer_cache.end() && params->buf.len <= iter->second.len)
++    {
++        if (params->buf.len) memcpy( iter->second.ptr, (char *)params->buf, params->buf.len );
++        params->ptr = iter->second.ptr;
++    }
+     else
+     {
+-        memcpy( params->ptr, (char *)params->buf, params->buf.len );
+-        buffer_cache[params->buf] = params->ptr;
++        if (params->buf.len) memcpy( params->ptr, (char *)params->buf, params->buf.len );
++        buffer_cache[params->buf.ptr] = { (void *)params->ptr, params->buf.len };
+     }
+     pthread_mutex_unlock( &buffer_cache_lock );
+ 
