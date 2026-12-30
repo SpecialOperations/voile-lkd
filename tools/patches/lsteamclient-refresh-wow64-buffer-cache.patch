@@ -13,24 +13,22 @@ the payload fits, and swap in the newly allocated larger buffer when it grows.
 
 --- a/unixlib.cpp
 +++ b/unixlib.cpp
-@@ -802,32 +802,28 @@
+@@ -803,32 +803,29 @@
      return 0;
  }
  
 -namespace std
--{
++struct cached_buffer
+ {
 -template<> struct hash< struct u_buffer >
 -{
 -    using argument_type = struct u_buffer;
 -    using result_type = std::size_t;
 -    result_type operator()( argument_type const& buf ) const { return buf.ptr; }
--};
--}
-+struct cached_buffer
-+{
 +    void *ptr;
 +    UINT64 len;
-+};
+ };
+-}
  
  static pthread_mutex_t buffer_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 -static std::unordered_map< struct u_buffer, void * > buffer_cache;
