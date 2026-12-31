@@ -489,7 +489,25 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
   g_probe_have_last = YES;
 }
 
-@interface WsdView : NSView
+static int g_ime_source = -1; /* unknown until the first eligible key after an input source change */
+static BOOL g_ime_disabled;
+
+/* The menu override belongs to one window. It never overrides the client's opt-out. */
+enum { InputAutomatic, InputUnlocked, InputRawKeys };
+
+@interface WsdView : NSView <NSTextInputClient, NSMenuItemValidation> {
+  NSString *_preedit;
+  NSRange _selection;
+  NSMutableIndexSet *_imeKeys;
+  NSPoint _lastClick;
+  BOOL _hasClick, _plainKey, _rawKey, _imeUpdated;
+  NSInteger _inputMode;
+}
+@property BOOL imeEnabled, imeOpen, hasImeRect;
+@property NSRect imeRectPx;
+- (void)cancelComposition;
+- (void)resetTextFocus;
+- (BOOL)manualTextInput;
 @property(weak) id owner; /* WsdWindow */
 @end
 
@@ -2505,9 +2523,184 @@ static CAMetalLayer *make_metal_layer(void) {
   [self.ww noteKey:e.keyCode down:down];
   [self.ww sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:chars];
 }
-- (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
-- (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
+- (int)queryInputMethod {
+  TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+  if (!source) return -1;
+  CFStringRef type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType);
+  BOOL ime = type && (CFEqual(type, kTISTypeKeyboardInputMode) ||
+                      CFEqual(type, kTISTypeKeyboardInputMethodWithoutModes) ||
+                      CFEqual(type, kTISTypeKeyboardInputMethodModeEnabled));
+  CFRelease(source);
+  return ime;
+}
+- (BOOL)usesInputMethod {
+  if (g_ime_source < 0) g_ime_source = [self queryInputMethod];
+  return g_ime_source > 0;
+}
+- (BOOL)manualTextInput {
+  return _inputMode == InputUnlocked;
+}
+- (BOOL)imeAllowed {
+  if (!self.imeEnabled || _inputMode == InputRawKeys || g_injecting || g_relative_global ||
+      self.ww.relative || !self.window.keyWindow) return NO;
+  /* Some games draw their own pointer while keeping the system cursor hidden.
+   * Only a user-selected override may compose without a caret and a visible cursor. */
+  if ([self manualTextInput]) return YES;
+  return !g_cursor_hidden && !g_cursor_hide_wanted && (self.hasImeRect || self.imeOpen);
+}
+- (void)resetTextFocus {
+  self.imeOpen = self.hasImeRect = NO;
+  [self cancelComposition];
+}
+- (void)chooseInputMode:(NSMenuItem *)item {
+  if (!self.imeEnabled) return;
+  g_ime_source = -1;
+  if (_inputMode == item.tag) return;
+  _inputMode = item.tag;
+  [self cancelComposition];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+  if (item.action != @selector(chooseInputMode:)) return YES;
+  item.state = self.imeEnabled && _inputMode == item.tag ? NSControlStateValueOn : NSControlStateValueOff;
+  return self.imeEnabled;
+}
+- (BOOL)hasMarkedText { return _preedit.length != 0; }
+- (NSRange)markedRange { return NSMakeRange(self.hasMarkedText ? 0 : NSNotFound, _preedit.length); }
+- (NSRange)selectedRange { return self.hasMarkedText ? _selection : NSMakeRange(0, 0); }
+- (NSArray *)validAttributesForMarkedText { return @[]; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { return NSNotFound; }
+- (NSInteger)windowLevel { return self.window.level; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)actual {
+  if (r.location >= _preedit.length) return nil;
+  r.length = MIN(r.length, _preedit.length - r.location);
+  if (actual) *actual = r;
+  return [[NSAttributedString alloc] initWithString:[_preedit substringWithRange:r]];
+}
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)actual {
+  if (actual) *actual = r;
+  if (self.hasImeRect) {
+    NSRect rect = self.imeRectPx;
+    CGPoint start = [self.ww screenPointForPixel:rect.origin];
+    CGPoint end = [self.ww screenPointForPixel:NSMakePoint(NSMaxX(rect), NSMaxY(rect))];
+    /* The warp helper uses Quartz's top-left origin. AppKit expects the lower left. */
+    return NSMakeRect(start.x, NSMaxY(primary_screen_metrics().frame) - end.y,
+                      MAX(1, end.x - start.x), MAX(1, end.y - start.y));
+  }
+  NSPoint p = _hasClick ? _lastClick : NSMakePoint(NSMidX(self.bounds), 24);
+  return [self.window convertRectToScreen:[self convertRect:NSMakeRect(p.x, p.y, 1, 16) toView:nil]];
+}
+
+- (void)unmarkText {
+  if (!self.hasMarkedText) return;
+  _preedit = nil;
+  _imeUpdated = YES;
+  struct wsd_ev_ime_update ev = {self.ww.windowId, WSD_IME_HAS_COMP};
+  [self.ww sendEvent:WSD_EV_IME_UPDATE payload:&ev len:sizeof(ev) extra:nil];
+}
+- (void)cancelComposition {
+  if (!self.hasMarkedText) return;
+  [self unmarkText];
+  [self.inputContext discardMarkedText];
+}
+- (void)setMarkedText:(id)value selectedRange:(NSRange)sel replacementRange:(NSRange)replacement {
+  if (![self imeAllowed]) return;
+  NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+  if (replacement.location <= _preedit.length && _preedit && replacement.length <= _preedit.length - replacement.location) {
+    text = [_preedit stringByReplacingCharactersInRange:replacement withString:text];
+    if (sel.location <= text.length) sel.location += replacement.location;
+  }
+  if (!text.length) { [self unmarkText]; return; }
+  NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+  struct wsd_ev_ime_update ev = {self.ww.windowId, WSD_IME_HAS_COMP};
+  if (!bytes || bytes.length > WSD_MAX_PAYLOAD - sizeof(ev) || memchr(bytes.bytes, 0, bytes.length)) {
+    [self cancelComposition];
+    return;
+  }
+  _imeUpdated = YES;
+  _preedit = [text copy];
+  sel.location = MIN(sel.location, text.length);
+  sel.length = MIN(sel.length, text.length - sel.location);
+  _selection = sel;
+  ev.comp_len = (uint32_t)bytes.length;
+  ev.cursor_begin = (uint32_t)[[text substringToIndex:sel.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  ev.cursor_end = (uint32_t)[[text substringToIndex:NSMaxRange(sel)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  [self.ww sendEvent:WSD_EV_IME_UPDATE payload:&ev len:sizeof(ev) extra:bytes];
+  [self.inputContext invalidateCharacterCoordinates];
+}
+- (void)insertText:(id)value replacementRange:(NSRange)replacement {
+  if (![self imeAllowed]) return;
+  NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+  /* Some IMEs have their own English mode. Leave a plain keystroke to the game. */
+  if (_plainKey && !_imeUpdated && text.length == 1 && [text characterAtIndex:0] < 128) {
+    _rawKey = YES;
+    return;
+  }
+  NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+  if (!bytes.length || memchr(bytes.bytes, 0, bytes.length)) { [self unmarkText]; return; }
+  _imeUpdated = YES;
+  _preedit = nil;
+  /* A long commit (e.g. dictation) can span packets. Never split a UTF-8 character. */
+  const uint8_t *p = bytes.bytes;
+  for (NSUInteger i = 0; i < bytes.length;) {
+    struct wsd_ev_ime_update ev = {self.ww.windowId, WSD_IME_HAS_RESULT};
+    NSUInteger end = MIN(i + WSD_MAX_PAYLOAD - sizeof(ev), bytes.length);
+    while (end < bytes.length && (p[end] & 0xc0) == 0x80) end--;
+    ev.result_len = (uint32_t)(end - i);
+    NSData *part = [bytes subdataWithRange:NSMakeRange(i, end - i)];
+    [self.ww sendEvent:WSD_EV_IME_UPDATE payload:&ev len:sizeof(ev) extra:part];
+    i = end;
+  }
+}
+- (void)doCommandBySelector:(SEL)selector { _rawKey = YES; }
+
+- (BOOL)handleIMEKey:(NSEvent *)e {
+  if (![self imeAllowed]) return NO;
+  if (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))
+    return NO;
+  BOOL marked = self.hasMarkedText;
+  if (!marked) {
+    NSString *chars = e.charactersIgnoringModifiers;
+    unichar c = chars.length ? [chars characterAtIndex:0] : 0;
+    if (c <= ' ' || c == 0x7f || (c >= 0xf700 && c <= 0xf8ff)) return NO;
+    /* Custom controls may switch sources without a new text focus event. */
+    if ([self manualTextInput]) g_ime_source = -1;
+    if (![self usesInputMethod]) return NO;
+  }
+  _plainKey = !marked;
+  _rawKey = _imeUpdated = NO;
+  NSTextInputContext *context = self.inputContext;
+  if ([self manualTextInput] && self.window.firstResponder == self &&
+      NSApp.active && NSTextInputContext.currentInputContext != context) [context activate];
+  BOOL handled = [context handleEvent:e];
+  _plainKey = NO;
+  /* Esc dismisses the composition before it can dismiss the game's chat box. */
+  if (marked && e.keyCode == kVK_Escape && !_imeUpdated && (!handled || _rawKey))
+    [self cancelComposition];
+  return _imeUpdated || (handled && !_rawKey);
+}
+- (void)keyDown:(NSEvent *)e {
+  /* A key that started as hardware must also end as hardware, even across a mode switch. */
+  if (!e.isARepeat) [_imeKeys removeIndex:e.keyCode];
+  if (!(e.isARepeat && [self.ww.heldKeys containsIndex:e.keyCode]) && [self handleIMEKey:e]) {
+    if (!_imeKeys) _imeKeys = [NSMutableIndexSet indexSet];
+    [_imeKeys addIndex:e.keyCode];
+    return;
+  }
+  if ([_imeKeys containsIndex:e.keyCode]) return;
+  /* A game can close chat without moving the pointer or switching windows. A multi-line
+   * editor will report its new caret when it handles the raw Return or Tab. */
+  if (self.imeEnabled && !g_injecting &&
+      ((g_cursor_hide_wanted && ![self manualTextInput]) || e.keyCode == kVK_Return ||
+       e.keyCode == kVK_ANSI_KeypadEnter || e.keyCode == kVK_Escape || e.keyCode == kVK_Tab))
+    [self resetTextFocus];
+  [self key:e down:YES];
+}
+- (void)keyUp:(NSEvent *)e {
+  if ([_imeKeys containsIndex:e.keyCode]) { [_imeKeys removeIndex:e.keyCode]; return; }
+  [self key:e down:NO];
+}
 - (void)flagsChanged:(NSEvent *)e {
+  if ([self imeAllowed] && (self.hasMarkedText || [self usesInputMethod])) [self.inputContext handleEvent:e];
   NSEventModifierFlags bit = 0;
   switch (e.keyCode) {
   case kVK_Shift: case kVK_RightShift: bit = NSEventModifierFlagShift; break;
@@ -2525,6 +2718,11 @@ static CAMetalLayer *make_metal_layer(void) {
 }
 - (void)button:(NSEvent *)e which:(uint32_t)b down:(BOOL)down {
   struct wsd_ev_button m = {self.ww.windowId, b, down, (uint32_t)(e.modifierFlags >> 16), 0, 0, [self evNs:e]};
+  if (down && self.imeEnabled && !g_injecting) {
+    [self resetTextFocus];
+    _lastClick = [self convertPoint:e.locationInWindow fromView:nil];
+    _hasClick = YES;
+  }
   [self pixelPoint:e x:&m.x y:&m.y];
   [self.ww sendEvent:WSD_EV_BUTTON payload:&m len:sizeof(m) extra:nil];
 }
@@ -2752,6 +2950,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
       [self sendKey:modifiers[i] down:YES];
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
+  g_ime_source = -1;
   /* the window is key: a relative-mode window takes the pointer once it shows frames, whether it held it before or
    * its request came while the window was not key (see WSD_RELATIVE_MOUSE) */
   if (self.relative && !g_relative_global && !self.stalled) {
@@ -2767,6 +2966,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   reassert_cursor_hide();
 }
 - (void)windowDidResignKey:(NSNotification *)n {
+  [self.view resetTextFocus];
   g_warp_jump = CGPointZero; /* the next moves are no longer this window's */
   /* The pointer disassociation is global: leaving the window (Cmd+Tab, another app, a notification) must give the
    * user their cursor back at once, whatever the game does with the focus event (2026-10-03 session: the cursor
@@ -4018,6 +4218,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 }
 
 - (void)destroy {
+  [self.view cancelComposition];
   [self logState:"destroy"];
   [self removeOverlay];
   if (self.pendingBuffer) [self releaseBuffer:self.pendingBuffer serial:self.pendingSerial shown:NO];
@@ -4668,9 +4869,40 @@ static void maybe_apply_app_icon(WsdClient *client) {
     if (w) [w setFullscreenMode:m->value != 0];
     break;
   }
+  case WSD_IME_SET_STATE: {
+    NEED(wsd_ime_state);
+    WsdView *view = [self win:m->window_id req:type].view;
+    view.imeEnabled = !g_ime_disabled && (m->state == WSD_IME_AUTO || m->state == WSD_IME_OPEN);
+    if (view.imeEnabled && m->state == WSD_IME_OPEN) view.imeOpen = YES;
+    else [view resetTextFocus];
+    break;
+  }
+  case WSD_IME_SET_RECT: {
+    NEED(wsd_ime_rect);
+    WsdView *view = [self win:m->window_id req:type].view;
+    if (!view.imeEnabled) break;
+    view.imeRectPx = NSMakeRect(m->x, m->y, m->width, m->height);
+    view.hasImeRect = YES;
+    if (view.hasMarkedText) [view.inputContext invalidateCharacterCoordinates];
+    break;
+  }
   case WSD_CURSOR_VISIBLE: {
     NEED(wsd_window_flag);
+    BOOL hiding = !m->value && !g_cursor_hide_wanted;
     g_cursor_hide_wanted = !m->value;
+    /* Wine can hide the pointer for a few ms as its composition window appears.
+     * Automatic mode passes keys through immediately. Allow time for the cursor to
+     * return before discarding the preedit unless input or focus has already changed. */
+    if (hiding) {
+      static unsigned generation;
+      unsigned hide = ++generation;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (generation != hide || !g_cursor_hide_wanted) return;
+        for (WsdClient *c in g_clients.allObjects)
+          for (WsdWindow *w in c.windows.allValues)
+            if (![w.view manualTextInput]) [w.view resetTextFocus];
+      });
+    }
     sync_cursor();
     break;
   }
@@ -4688,6 +4920,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
     WsdWindow *w = [self win:m->window_id req:type];
     if (!w) break;
     BOOL on = m->value != 0;
+    if (on) [w.view resetTextFocus];
     /* The pointer belongs to the game only while its window is key and shows frames, since disassociating it is
      * global: a request made before waits, and -windowDidBecomeKey: or the next frame shown takes the pointer. */
     if (on && (w.stalled || !w.window.keyWindow)) {
@@ -5534,6 +5767,16 @@ static void make_menu(void) {
                                           action:@selector(toggleFullScreen:)
                                    keyEquivalent:@"f"];
   fsItem.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+  [winMenu addItem:NSMenuItem.separatorItem];
+  NSString *title = fr ? @"Méthode de saisie" : @"Input Method";
+  NSMenu *input = [[NSMenu alloc] initWithTitle:title];
+  [input addItemWithTitle:fr ? @"Automatique" : @"Automatic" action:@selector(chooseInputMode:)
+            keyEquivalent:@""].tag = InputAutomatic;
+  [input addItemWithTitle:fr ? @"Quand la souris est libre" : @"When Mouse Is Unlocked"
+                   action:@selector(chooseInputMode:) keyEquivalent:@""].tag = InputUnlocked;
+  [input addItemWithTitle:fr ? @"Désactivée" : @"Off" action:@selector(chooseInputMode:)
+            keyEquivalent:@""].tag = InputRawKeys;
+  [winMenu addItemWithTitle:title action:nil keyEquivalent:@""].submenu = input;
   winItem.submenu = winMenu;
   [bar addItem:winItem];
   NSApp.windowsMenu = winMenu;
@@ -5850,6 +6093,15 @@ int main(int argc, char **argv) {
     }];
 
     [NSApplication sharedApplication];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { g_ime_source = -1; }];
+    const char *disable_ime = getenv("WSD_DISABLE_IME");
+    g_ime_disabled = disable_ime && !strcmp(disable_ime, "1");
+    [NSDistributedNotificationCenter.defaultCenter
+        addObserverForName:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged
+                    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+      g_ime_source = -1;
+    }];
     static WsdAppDelegate *delegate;
     delegate = [WsdAppDelegate new];
     NSApp.delegate = delegate;

@@ -66,6 +66,8 @@ enum {
   WSD_CAMERA_LIST = 41,      /* no payload: enumerate macOS AVFoundation cameras */
   WSD_CAMERA_OPEN = 42,      /* wsd_camera_open + 1 SHM fd: start BGR24 camera capture into double-buffered SHM */
   WSD_CAMERA_CLOSE = 43,     /* wsd_camera_stream: stop camera capture and release SHM */
+  WSD_IME_SET_STATE = 44,   /* wsd_ime_state: opt a window into composition */
+  WSD_IME_SET_RECT = 45,    /* wsd_ime_rect: position the candidate UI */
 };
 
 /* server -> client */
@@ -93,6 +95,7 @@ enum {
   WSD_EV_CAMERA_LIST = 121,     /* wsd_ev_camera_list + count * wsd_camera_info */
   WSD_EV_CAMERA_OPENED = 122,   /* wsd_ev_camera_opened: result of WSD_CAMERA_OPEN */
   WSD_EV_CAMERA_FRAME = 123,    /* wsd_ev_camera_frame: new frame published in SHM */
+  WSD_EV_IME_UPDATE = 124,      /* wsd_ev_ime_update + UTF-8 preedit and result */
 };
 
 enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
@@ -133,6 +136,13 @@ struct wsd_window_create {
 };
 struct wsd_window { uint32_t window_id; };
 struct wsd_window_flag { uint32_t window_id; uint32_t value; };
+enum { WSD_IME_OFF, WSD_IME_AUTO, WSD_IME_OPEN };
+struct wsd_ime_state { uint32_t window_id, state; };
+struct wsd_ime_rect {
+  uint32_t window_id;
+  int32_t x, y; /* window pixels, top-left origin */
+  uint32_t width, height;
+};
 struct wsd_cursor_clip {
   uint32_t window_id;
   uint32_t enable;
@@ -230,6 +240,13 @@ struct wsd_app_icon {
   uint64_t size;           /* stride * height; pixels are BGRA8 with straight (not premultiplied) alpha */
 };
 
+enum { WSD_IME_HAS_COMP = 1u << 0, WSD_IME_HAS_RESULT = 1u << 1 };
+struct wsd_ev_ime_update {
+  uint32_t window_id;
+  uint32_t flags; /* WSD_IME_HAS_*; empty composition clears the preedit */
+  uint32_t cursor_begin, cursor_end; /* selection in UTF-8 bytes of the preedit */
+  uint32_t comp_len, result_len; /* following UTF-8 byte counts, without terminators */
+};
 struct wsd_ev_key {
   uint32_t window_id;
   uint32_t flags;      /* WSD_KEY_* */
@@ -382,6 +399,9 @@ WSD_ASSERT_SIZE(wsd_debug_input, 16);
 WSD_ASSERT_SIZE(wsd_audio_ring, 64);
 WSD_ASSERT_SIZE(wsd_audio_open, 40);
 WSD_ASSERT_SIZE(wsd_app_icon, 32);
+WSD_ASSERT_SIZE(wsd_ime_state, 8);
+WSD_ASSERT_SIZE(wsd_ime_rect, 20);
+WSD_ASSERT_SIZE(wsd_ev_ime_update, 24);
 WSD_ASSERT_SIZE(wsd_ev_key, 24);
 WSD_ASSERT_SIZE(wsd_ev_button, 32);
 WSD_ASSERT_SIZE(wsd_ev_motion, 24);
