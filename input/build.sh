@@ -21,7 +21,9 @@ if [ ! -f "$PREFIX/lib/libSDL3.a" ] || [ "$(cat "$PREFIX/VERSION" 2>/dev/null)" 
   fi
   rm -rf "$SDL" "$B/sdl3-build" "$PREFIX"
   tar -xzf "$archive" -C "$B"
+MACOS_MIN="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
   cmake -S "$SDL" -B "$B/sdl3-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
     -DSDL_INSTALL_DOCS=OFF -DSDL_AUDIO=OFF -DSDL_VIDEO=OFF -DSDL_GPU=OFF -DSDL_RENDER=OFF -DSDL_CAMERA=OFF \
     -DSDL_DIALOG=OFF -DSDL_TRAY=OFF -DSDL_HAPTIC=OFF -DSDL_JOYSTICK=ON -DSDL_HIDAPI=ON -DSDL_SENSOR=ON \
@@ -31,10 +33,11 @@ if [ ! -f "$PREFIX/lib/libSDL3.a" ] || [ "$(cat "$PREFIX/VERSION" 2>/dev/null)" 
   echo "$SDL_VERSION" >"$PREFIX/VERSION"
 fi
 
+MACOS_MIN="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 # The frameworks and libraries SDL's static build names for its users, without the library itself.
 sdl_libs=$(sed -n 's/^Libs: *//p' "$PREFIX/lib/pkgconfig/sdl3.pc" | sed -e 's/-L[^ ]*//' -e 's/-lSDL3//')
 # shellcheck disable=SC2086
-clang -arch arm64 -O2 -Wall -I"$PREFIX/include" -o "$S/bin/obelisk-input" "$S/obelisk-input.c" \
+clang -arch arm64 "-mmacosx-version-min=$MACOS_MIN" -O2 -Wall -I"$PREFIX/include" -o "$S/bin/obelisk-input" "$S/obelisk-input.c" \
   "$PREFIX/lib/libSDL3.a" $sdl_libs -framework CoreFoundation
 codesign -s - -f "$S/bin/obelisk-input"
 cp "$SDL/LICENSE.txt" "$S/bin/SDL3-LICENSE.txt"
