@@ -849,9 +849,90 @@ static OSStatus vpio_capture(void *ref, AudioUnitRenderActionFlags *flags, const
   return noErr;
 }
 
+static AudioDeviceID default_input_device(void) {
+  AudioDeviceID dev = kAudioObjectUnknown;
+  UInt32 size = sizeof(dev);
+  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain};
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev) != noErr) {
+    return kAudioObjectUnknown;
+  }
+  return dev;
+}
+
+static BOOL audio_device_is_virtual_vr_mic(AudioDeviceID dev) {
+  if (dev == kAudioObjectUnknown) return NO;
+  AudioObjectPropertyAddress addr = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain};
+  CFStringRef uid = NULL;
+  UInt32 size = sizeof(uid);
+  if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &size, &uid) != noErr || !uid) return NO;
+  BOOL match = CFEqual(uid, CFSTR("ObeliskVRMic_UID")) || CFEqual(uid, CFSTR("VRminMic_UID"));
+  CFRelease(uid);
+  return match;
+}
+
+static BOOL audio_device_has_input(AudioDeviceID dev) {
+  AudioObjectPropertyAddress addr = {kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput,
+                                     kAudioObjectPropertyElementMain};
+  UInt32 size = 0;
+  if (AudioObjectGetPropertyDataSize(dev, &addr, 0, NULL, &size) != noErr || size == 0) return NO;
+  AudioBufferList *list = malloc(size);
+  if (!list) return NO;
+  BOOL has = NO;
+  if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &size, list) == noErr) {
+    for (UInt32 i = 0; i < list->mNumberBuffers; i++) {
+      if (list->mBuffers[i].mNumberChannels > 0) { has = YES; break; }
+    }
+  }
+  free(list);
+  return has;
+}
+
+static AudioDeviceID find_fallback_physical_input_device(void) {
+  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain};
+  UInt32 size = 0;
+  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr || size == 0) {
+    return kAudioObjectUnknown;
+  }
+  UInt32 count = size / (UInt32)sizeof(AudioDeviceID);
+  AudioDeviceID *ids = malloc(size);
+  if (!ids) return kAudioObjectUnknown;
+  AudioDeviceID bestBuiltIn = kAudioObjectUnknown;
+  AudioDeviceID bestNonVirtual = kAudioObjectUnknown;
+  AudioDeviceID bestOther = kAudioObjectUnknown;
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids) == noErr) {
+    AudioObjectPropertyAddress tAddr = {kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal,
+                                        kAudioObjectPropertyElementMain};
+    for (UInt32 i = 0; i < count; i++) {
+      AudioDeviceID id = ids[i];
+      if (!audio_device_has_input(id) || audio_device_is_virtual_vr_mic(id)) continue;
+      UInt32 transport = 0, tSize = sizeof(transport);
+      AudioObjectGetPropertyData(id, &tAddr, 0, NULL, &tSize, &transport);
+      if (transport == kAudioDeviceTransportTypeBuiltIn) { bestBuiltIn = id; break; }
+      if (transport != kAudioDeviceTransportTypeVirtual && bestNonVirtual == kAudioObjectUnknown) bestNonVirtual = id;
+      if (bestOther == kAudioObjectUnknown) bestOther = id;
+    }
+  }
+  free(ids);
+  if (bestBuiltIn != kAudioObjectUnknown) return bestBuiltIn;
+  if (bestNonVirtual != kAudioObjectUnknown) return bestNonVirtual;
+  return bestOther;
+}
+
+static BOOL vr_mic_shm_is_live(void);
+
 /* On g_audio_queue: initialize the shared VoiceProcessingIO unit if not already active. */
 static OSStatus vpio_ensure(void) {
   if (g_vpio.unit) return noErr;
+  /* VoiceProcessingIO captures from macOS's system default input device. If a previous VR session left
+   * macOS stranded on the virtual VR mic with no active VR producer, skip VPIO so setUpInput: falls back
+   * to AUHAL on a real physical microphone instead of capturing silence. */
+  if (!vr_mic_shm_is_live() && audio_device_is_virtual_vr_mic(default_input_device())) {
+    LOG("VoiceProcessingIO skipped: macOS default input is stranded virtual VR mic; falling back to physical mic");
+    return kAudioHardwareBadDeviceError;
+  }
   AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO,
                                     kAudioUnitManufacturer_Apple, 0, 0};
   AudioComponent comp = AudioComponentFindNext(NULL, &desc);
@@ -971,6 +1052,29 @@ struct obelisk_vr_mic_shm {
 };
 _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRAMES * 2,
                "obelisk_vr_mic_shm layout");
+
+static BOOL vr_mic_shm_is_live(void) {
+  char shmPath[128];
+  snprintf(shmPath, sizeof(shmPath), "/tmp/obelisk-vr-mic-%u.shm", (unsigned)getuid());
+  int fd = open(shmPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return NO;
+  struct stat st;
+  BOOL live = NO;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+      (size_t)st.st_size >= sizeof(struct obelisk_vr_mic_shm)) {
+    uint32_t hdr[8] = {0};
+    if (pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)) {
+      uint32_t magic = hdr[0], ver = hdr[1], ring = hdr[4], prodPid = hdr[5], active = hdr[6];
+      if (magic == OBELISK_VR_MIC_MAGIC && ver == OBELISK_VR_MIC_VERSION &&
+          ring == OBELISK_VR_MIC_RING_FRAMES && active != 0 &&
+          prodPid > 1 && kill((pid_t)prodPid, 0) == 0) {
+        live = YES;
+      }
+    }
+  }
+  close(fd);
+  return live;
+}
 
 @interface WsdAudio : NSObject
 @property uint32_t streamId;
@@ -1369,6 +1473,14 @@ _Static_assert(sizeof(struct obelisk_vr_mic_shm) == 64 + OBELISK_VR_MIC_RING_FRA
   if (e == noErr) {
     size = sizeof(dev);
     e = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
+    if (e == noErr && !vr_mic_shm_is_live() && audio_device_is_virtual_vr_mic(dev)) {
+      AudioDeviceID fallback = find_fallback_physical_input_device();
+      if (fallback != kAudioObjectUnknown) {
+        LOG("audio input stream %u: default input is stranded virtual VR mic; using physical input device %u",
+            self.streamId, (unsigned)fallback);
+        dev = fallback;
+      }
+    }
     if (e == noErr && dev == kAudioObjectUnknown) e = kAudioHardwareBadDeviceError; /* no microphone */
   }
   if (e == noErr) e = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, sizeof(dev));
