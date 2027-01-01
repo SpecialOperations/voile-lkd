@@ -2991,7 +2991,10 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 - (void)windowDidChangeOcclusionState:(NSNotification *)n {
   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
-  if (shown) [self tick:nil];
+  if (shown) {
+    if (self.overlay) [self.overlay resetFrameGenHistoryForResume];
+    [self tick:nil];
+  }
 }
 /* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
 - (void)windowDidMiniaturize:(NSNotification *)n {
@@ -3329,10 +3332,11 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   int maxD = (int)self.layer.maximumDrawableCount;
   BOOL direct = self.isOverlay && self.base.directScanout;
   /* Windowed composited sublayers sit behind WindowServer (+1 frame latency before presentedHandler
-   * fires). Holding back a drawable (maxD - 1 == 2) starves 120 Hz compositing into an 8.33/16.67 ms
-   * (80 FPS) cadence, so allow all 3 drawables in flight when composited and keep maxD - 1 in
-   * direct-to-display fullscreen for lowest latency. */
-  if (!direct && self.isOverlay && maxD >= 3) return maxD;
+   * fires), and active 2x FrameGen submits two drawables per real frame (interpolated + held real).
+   * Holding back a drawable (maxD - 1 == 2) starves 120 Hz compositing or direct-scanout FrameGen
+   * into an 8.33/16.67 ms (80 FPS) cadence, so allow all 3 drawables in flight when composited or
+   * when FrameGen is active, and keep maxD - 1 in direct-to-display fullscreen without FrameGen. */
+  if ((!direct || self.fgActive) && self.isOverlay && maxD >= 3) return maxD;
   return (self.nPresented > 0 && maxD >= 2) ? (maxD - 1) : maxD;
 }
 
@@ -3363,6 +3367,16 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     sw.occludedTimerPending = NO;
     if (sw.pendingBuffer) [sw tickPlane];
   });
+}
+
+- (void)resetFrameGenHistoryForResume {
+  self.fgHasHistory = NO;
+  self.fgResetHistory = YES;
+  self.fgRealPending = NO;
+  self.fgLastFrameNs = 0;
+  self.fgLastClientNs = 0;
+  self.fgDisengageStreak = 0;
+  self.fgGpuEmaNs = 0.0;
 }
 
 - (void)disengageFrameGen {
@@ -3408,6 +3422,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   /* A window macOS does not show (covered, on another Space, the screen locked) has its drawables no longer taken:
    * drain pendingBuffer at ~30 Hz with presented_ns=0 so latch-paced clients never deadlock while occluded. */
   if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    if (self.isOverlay && (self.fgHasHistory || self.fgRealPending || self.fgLastFrameNs || self.fgLastClientNs)) {
+      [self resetFrameGenHistoryForResume];
+    }
     if (b && !redisplay) {
       if (tick_ns - self.occludedDrainNs >= 33 * NSEC_PER_MSEC) {
         self.occludedDrainNs = tick_ns;
@@ -3481,7 +3498,9 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     if (dtNs > 0 && dtNs < 250000000ULL) {
       smoothNs = smoothNs ? (uint64_t)(smoothNs * 0.8 + dtNs * 0.2) : dtNs;
     }
-    BOOL longGap = dtNs == 0 || dtNs >= 250000000ULL;
+    BOOL firstFrame = (dtNs == 0);
+    BOOL stallGap = (dtNs >= 250000000ULL);
+    BOOL longGap = firstFrame || stallGap;
     double realDtEmaNs = (double)smoothNs;
     if (g_frame_gen_mode == WsdFrameGenModeOff) {
       if (self.fgActive) [self disengageFrameGen];
@@ -3509,21 +3528,30 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
         } else {
           self.fgSlowStreak = 0;
         }
-      } else if (longGap) {
+      } else if (stallGap) {
         self.fgCooldownUntilNs = tick_ns + 2 * NSEC_PER_SEC;
         [self disengageFrameGen];
+      } else if (firstFrame) {
+        self.fgHasHistory = NO;
+        self.fgResetHistory = YES;
+        self.fgRealPending = NO;
       } else {
         BOOL nearRefresh = realDtEmaNs > 0.0 && realDtEmaNs < 1.12 * refreshNs;
         BOOL queueSaturated = g_gpuSchedWaitEmaNs > 0.45 * refreshNs ||
                               (realDtEmaNs > 0.0 && g_gpuFenceWaitEmaNs > 0.80 * realDtEmaNs);
-        BOOL execOverBudget = self.fgActive && realDtEmaNs > 0.0 && self.fgGpuEmaNs > 0.70 * realDtEmaNs;
+        BOOL execOverBudget = self.fgActive && realDtEmaNs > 0.0 &&
+                              self.fgGpuEmaNs > 0.90 * realDtEmaNs && self.fgGpuEmaNs > 12000000.0;
         BOOL tooSlow = realDtEmaNs > 60000000.0;
         if (nearRefresh || queueSaturated || execOverBudget || tooSlow) {
           if (++self.fgDisengageStreak >= 12) {
-            LOG("window %u: MetalFX FrameGen adaptive disengaged (dt=%.2f ms, swait=%.2f ms, fwait=%.2f ms, fgexec=%.2f ms)",
-                self.windowId, realDtEmaNs / 1e6, g_gpuSchedWaitEmaNs / 1e6, g_gpuFenceWaitEmaNs / 1e6,
+            const char *reason = tooSlow ? "tooSlow"
+                               : queueSaturated ? "queueSaturated"
+                               : execOverBudget ? "execOverBudget"
+                               : "nearRefresh";
+            LOG("window %u: MetalFX FrameGen adaptive disengaged [%s] (dt=%.2f ms, swait=%.2f ms, fwait=%.2f ms, fgexec=%.2f ms)",
+                self.windowId, reason, realDtEmaNs / 1e6, g_gpuSchedWaitEmaNs / 1e6, g_gpuFenceWaitEmaNs / 1e6,
                 self.fgGpuEmaNs / 1e6);
-            self.fgCooldownUntilNs = tick_ns + 2 * NSEC_PER_SEC;
+            self.fgCooldownUntilNs = tick_ns + (execOverBudget ? 5 : 2) * NSEC_PER_SEC;
             [self disengageFrameGen];
           }
         } else {
