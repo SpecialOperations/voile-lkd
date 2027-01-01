@@ -2605,6 +2605,7 @@ static CAMetalLayer *make_metal_layer(void) {
 - (void)setMarkedText:(id)value selectedRange:(NSRange)sel replacementRange:(NSRange)replacement {
   if (![self imeAllowed]) return;
   NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+  if (!text) text = @"";
   if (replacement.location <= _preedit.length && _preedit && replacement.length <= _preedit.length - replacement.location) {
     text = [_preedit stringByReplacingCharactersInRange:replacement withString:text];
     if (sel.location <= text.length) sel.location += replacement.location;

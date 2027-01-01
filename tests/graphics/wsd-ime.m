@@ -165,6 +165,17 @@ int main(void) {
     CHECK(!v.hasMarkedText && !w.heldKeys.count);
     quiet();
 
+    /* A nil replacement deletes only the requested part of the preedit. */
+    id missingText = nil;
+    [v setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0) replacementRange:replace];
+    expect_ime(WSD_IME_HAS_COMP, 2, 2, @"ni");
+    [v setMarkedText:missingText selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(1, 1)];
+    expect_ime(WSD_IME_HAS_COMP, 1, 1, @"n");
+    [v setMarkedText:missingText selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(0, 1)];
+    expect_ime(WSD_IME_HAS_COMP, 0, 0, @"");
+    CHECK(!v.hasMarkedText);
+    quiet();
+
     key(v, kVK_ANSI_N, @"n", 0, YES);
     expect_ime(WSD_IME_HAS_COMP, 7, 8, @"中😀a");
     key(v, kVK_Escape, @"\033", 0, YES);
