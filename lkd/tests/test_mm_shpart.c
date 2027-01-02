@@ -289,8 +289,33 @@ LT_TEST(anonymous_shared_partial_page)
     down();
 }
 
+/* Wine maps apisetschema.dll (opened read-only) over the start of an accessible anonymous reservation. */
+LT_TEST(read_only_file_over_accessible_memory)
+{
+    up(7);
+    lkd_fdobj *o = mk_obj(0x16000, "/apisetschema.dll");
+    atomic_store(&o->status_flags, LX_O_RDONLY);
+    LT_EQ(sc(LKD_NR_mmap, A, 0x40000, RW, PA | LX_MAP_FIXED, (uint64_t)-1, 0), A);
+    H(A)[0x16000] = 0x42; H(A)[0x17000] = 0x43;
+    LT_EQ(SMAP(A, 0x16000, LX_PROT_READ, SHF, o, 0), A);
+    for (int k = 0; k < 0x16; k++) LT_EQ(H(A)[k * 0x1000], (uint8_t)(0xa0 + k));
+    LT_EQ(H(A)[0x16000], 0x42); LT_EQ(H(A)[0x17000], 0x43);   /* the neighbours keep their bytes */
+    struct lkd_vma_info vi;
+    LT_EQ(lkd_mm_find(T->mm, A, 0, &vi), 0);
+    LT_EQ(vi.end - vi.start, 0x16000);
+    LT_EQ(vi.flags & LX_MAP_TYPE, LX_MAP_SHARED);
+    LT_STREQ(vi.name, "/apisetschema.dll");
+    LT_ERRNO(MPROTECT(A, 0x1000, RW), LX_EACCES);             /* as Linux: the file is not open for writing */
+    H(A)[0x16000] = 0x44;
+    uint8_t b = 0;
+    LT_EQ(pread(o->host_fd, &b, 1, 0), 1); LT_EQ(b, 0xa0);
+    lkd_fdobj_put(o);
+    down();
+}
+
 int main(void)
 {
+    LT_RUN(read_only_file_over_accessible_memory);
     LT_RUN(wine_kuser_shared_data);
     LT_RUN(siblings_rules);
     LT_RUN(sizes_and_offsets);

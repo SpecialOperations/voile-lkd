@@ -773,6 +773,14 @@ static int host_map_shared(const struct mm_mapreq *rq)
     return 0;
 }
 
+/* A MAP_SHARED mapping of a file opened read-only: it can never be written through this mapping, so it needs no host
+ * sharing to give the guest the file's bytes (later writes by others to the file are not seen; image files). */
+static int shared_ro_file(const struct mm_mapreq *rq)
+{
+    return rq->bk && rq->bk->kind == MB_FILE && rq->bk->host_fd >= 0 && !rq->bk->writable && !rq->bk->hbias &&
+           !(rq->vflags & VF_MAYWRITE) && !(rq->prot & LX_PROT_WRITE);
+}
+
 int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
 {
     uint64_t s = rq->addr, e = rq->addr + rq->len;
@@ -788,6 +796,14 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
                          (unsigned long long)s, (unsigned long long)rq->pgoff);
             return -LX_EINVAL;
         }
+    }
+    if (hostshared && mm_host_conflict(mm, s, e, 1, rq->prot, rq->bk, rq->pgoff) && shared_ro_file(rq) &&
+        !mm_host_conflict(mm, s, e, 0, rq->prot, rq->bk, rq->pgoff)) {
+        /* Same bytes for the guest, MAP_SHARED in maps, no host page shared with the siblings. */
+        lkd_log_once("mm: read-only MAP_SHARED at 0x%llx of %s shares a 16 KiB host page with other memory: "
+                     "mapped without host sharing", (unsigned long long)s, rq->bk->name ? rq->bk->name : "a file");
+        rq->vflags &= ~VF_HOSTSHARED;
+        hostshared = 0;
     }
     if (mm_host_conflict(mm, s, e, hostshared, rq->prot, rq->bk, rq->pgoff)) {
         lkd_log_once("mm: %s at 0x%llx len 0x%llx prot %u offset 0x%llx of %s would put an accessible mapping "
