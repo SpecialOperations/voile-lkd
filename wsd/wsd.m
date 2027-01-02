@@ -4377,6 +4377,10 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   self.dead = YES;
   for (WsdWindow *w in self.windows.allValues) [w destroy];
   [self.windows removeAllObjects];
+  /* its planes on other clients' windows go with it */
+  for (WsdClient *c in g_clients)
+    for (WsdWindow *w in c.windows.allValues)
+      if (w.overlay && w.overlay.client == self) [w removeOverlay];
   [self.buffers removeAllObjects]; /* textures die after in-flight command buffers release them */
   for (WsdAudio *a in self.audio.allValues) {
     audio_clock_leave(a);
@@ -4429,6 +4433,20 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
   WsdWindow *w = self.windows[@(wid)];
   if (!w) [self error:req code:-ENOENT];
   return w;
+}
+
+/* The window a client may place an overlay plane on: its own, else the one window of that id another client of this
+ * session has. A browser embedded in a game (CEF) draws from its own GPU process into a window of the game's. */
+- (WsdWindow *)winToPresent:(uint32_t)wid req:(uint32_t)req {
+  WsdWindow *w = self.windows[@(wid)], *found = nil;
+  if (w) return w;
+  for (WsdClient *c in g_clients) {
+    if (c == self || !(w = c.windows[@(wid)])) continue;
+    if (found) { [self error:req code:-EEXIST]; return nil; } /* ambiguous */
+    found = w;
+  }
+  if (!found) [self error:req code:-ENOENT];
+  return found;
 }
 
 - (void)createWindow:(const struct wsd_window_create *)c title:(NSString *)title {
@@ -5177,9 +5195,12 @@ static void maybe_apply_app_icon(WsdClient *client) {
   case WSD_PRESENT_REGION: {
     NEED(wsd_present_region);
     uint64_t rx = now_ns();
-    WsdWindow *w = [self win:m->present.window_id req:type];
+    WsdWindow *w = [self winToPresent:m->present.window_id req:type];
     if (!w) break;
-    if (!m->width || !m->height) { [w removeOverlay]; break; }
+    if (!m->width || !m->height) {
+      if (w.client == self || w.overlay.client == self) [w removeOverlay];
+      break;
+    }
     WsdBuffer *b = self.buffers[@(m->present.buffer_id)];
     if (!b) { [self error:type code:-ENOENT]; break; }
     if (g_headless) {
@@ -5188,11 +5209,14 @@ static void maybe_apply_app_icon(WsdClient *client) {
       w.lastBuffer = b;
       w.nPresented++;
       [w frameShownAt:rx];
-      [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
-      [w releaseBuffer:b serial:m->present.serial shown:YES];
+      [self send:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      struct wsd_ev_release rel = {b.bufferId, 1, m->present.serial};
+      [self send:WSD_EV_RELEASE payload:&rel len:sizeof(rel) extra:nil];
       break;
     }
+    if (w.overlay && w.overlay.client != self) [w removeOverlay]; /* the plane's events go to who presents to it */
     WsdWindow *o = [w overlayAt:NSMakeRect(m->x, m->y, m->width, m->height)];
+    o.client = self;
     maybe_apply_app_icon(self);
     if (o.pendingBuffer) {
       [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
@@ -5215,9 +5239,12 @@ static void maybe_apply_app_icon(WsdClient *client) {
   case WSD_PRESENT_REGION2: {
     NEED(wsd_present_region2);
     uint64_t rx = now_ns();
-    WsdWindow *w = [self win:m->region.present.window_id req:type];
+    WsdWindow *w = [self winToPresent:m->region.present.window_id req:type];
     if (!w) break;
-    if (!m->region.width || !m->region.height) { [w removeOverlay]; break; }
+    if (!m->region.width || !m->region.height) {
+      if (w.client == self || w.overlay.client == self) [w removeOverlay];
+      break;
+    }
     WsdBuffer *b = self.buffers[@(m->region.present.buffer_id)];
     if (!b) { [self error:type code:-ENOENT]; break; }
     id<MTLSharedEvent> waitEv = m->wait_event_id ? self.events[@(m->wait_event_id)] : nil;
@@ -5232,12 +5259,15 @@ static void maybe_apply_app_icon(WsdClient *client) {
       w.lastBuffer = b;
       w.nPresented++;
       [w frameShownAt:rx];
-      [w sendEvent:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
-      [w releaseBuffer:b serial:m->region.present.serial shown:YES];
+      [self send:WSD_EV_PRESENTED payload:&ev len:sizeof(ev) extra:nil];
+      struct wsd_ev_release rel = {b.bufferId, 1, m->region.present.serial};
+      [self send:WSD_EV_RELEASE payload:&rel len:sizeof(rel) extra:nil];
       signal_event_monotonic(sigEv, m->signal_value);
       break;
     }
+    if (w.overlay && w.overlay.client != self) [w removeOverlay]; /* the plane's events go to who presents to it */
     WsdWindow *o = [w overlayAt:NSMakeRect(m->region.x, m->region.y, m->region.width, m->region.height)];
+    o.client = self;
     maybe_apply_app_icon(self);
     if (o.pendingBuffer) {
       [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
